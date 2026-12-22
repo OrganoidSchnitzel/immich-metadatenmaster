@@ -24,7 +24,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from .. import users
+from .. import build as build_info, users
 from ..auth import COOKIE, MIN_LENGTH, SESSION_S, Auth, LoginThrottle, hash_password, password_state, \
     verify_password
 from ..config import ENV_NAMES, ENV_ONLY, Settings, env_overrides
@@ -573,7 +573,7 @@ def create_app(guesser: AgeGuesser | None = None, *, settings: Settings | None =
 
     @app.get("/settings", response_class=HTMLResponse)
     def settings_page(request: Request) -> Response:
-        return page(request, "settings.html")
+        return page(request, "settings.html", build=build_info.current())
 
     @app.get("/login", response_class=HTMLResponse)
     def login_page(request: Request, next: str = "/") -> Response:

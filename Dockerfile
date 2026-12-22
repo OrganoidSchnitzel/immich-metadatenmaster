@@ -26,6 +26,12 @@ RUN pip install ".[mivolo]" -c /tmp/torch-constraints.txt
 # MiVOLO's model package is not on PyPI: fetch it from a pinned commit and adapt it to current timm.
 RUN immich-metadatenmaster install-mivolo
 
+# Shown on the Settings page. Last, so that a new commit does not invalidate the layers above.
+ARG BUILD_COMMIT=
+ARG BUILD_DATE=
+ENV BUILD_COMMIT=${BUILD_COMMIT} \
+    BUILD_DATE=${BUILD_DATE}
+
 VOLUME /data
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \

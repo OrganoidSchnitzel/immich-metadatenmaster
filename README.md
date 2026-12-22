@@ -336,7 +336,8 @@ downloaded model (about 100 MB, fetched on the first estimate) live in the `/dat
 > make it reachable from the internet only through HTTPS (e.g. your reverse proxy). If several
 > people use it, let each log in with their Immich account instead (see [Several users](#several-users)).
 
-**Updating:** `docker compose pull && docker compose up -d`.
+**Updating:** `docker compose pull && docker compose up -d`. The bottom of the **Settings** page shows which
+build is running and when it was built.
 
 ### Option C: Unraid
 
