@@ -74,7 +74,7 @@ function showUndoResult(r) {
   if (!r) return;
   const parts = [`Restored ${r.restored} photo${r.restored === 1 ? "" : "s"}`];
   if (r.changed) parts.push(`${r.changed} left alone because they were changed in Immich since`);
-  if (r.failed) parts.push(`${r.failed} could not be cleared by Immich and keep the written location`);
+  if (r.failed) parts.push(`${r.failed} could not be restored and keep the written values`);
   if (r.skipped) parts.push(`${r.skipped} skipped (previous value unknown)`);
   resultEl.textContent = parts.join(" · ") + ".";
   resultEl.classList.toggle("warn", Boolean(r.changed || r.failed));

@@ -16,6 +16,7 @@ Nothing is written: the result is a suggestion for the clock offset used when se
 from __future__ import annotations
 
 import bisect
+import re
 import statistics
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -30,6 +31,15 @@ MOMENT_GAP_S = 15 * 60
 VISUAL_SAMPLES = 12
 # Similar-photo pairs whose offsets lie within this of each other agree.
 AGREE_S = 180
+# A detected offset smaller than this is measuring noise, not a wrong clock.
+MIN_OFFSET_S = MATCH_S
+# A clock is checked separately for each stretch of photos: it may be set (or go wrong) in between.
+PERIOD_GAP_S = 2 * 86400
+PERIOD_MAX_S = 14 * 86400
+# A stretch that says nothing by itself takes over the offset of a neighbouring one: this close it is as
+# good as its own, up to the second limit it is less certain.
+INHERIT_SURE_S = 7 * 86400
+INHERIT_MAX_S = 30 * 86400
 
 
 # Phones set their clocks from the network; cameras keep their own, even when they store a time zone.
@@ -40,8 +50,14 @@ PHONE_MAKES = {
 }
 
 
+# Samsung also made cameras (NX300, WB500, ST80, Galaxy Camera EK-GC100 …).
+_SAMSUNG_CAMERA = re.compile(r"(samsung\s+)?(nx|wb|ek-|st|es|pl|pv|dv|ex|tl|hz|mv|nv|digimax|vluu|gx-|[lsi]\d)")
+
+
 def is_phone(make: str | None, model: str | None) -> bool:
     make, model = (make or "").strip().lower(), (model or "").strip().lower()
+    if make.startswith("samsung") and ("techwin" in make or _SAMSUNG_CAMERA.match(model)):
+        return False
     if make in PHONE_MAKES or make.startswith(("xiaomi", "huawei", "samsung")):
         return True
     if make.startswith("sony") and model.startswith(("xq-", "so-", "sog", "sov", "xperia")):
@@ -59,6 +75,72 @@ class Shot:
 
     def brief(self) -> dict[str, Any]:
         return {"id": self.id, "file_name": self.file_name, "camera": self.camera, "local": self.local}
+
+
+def usable_offset(found: dict[str, Any]) -> int | None:
+    """The offset of a check's result: 0 for a right clock, None if the check is not sure enough."""
+    if found.get("confidence") not in {"high", "medium"} or found.get("offset_s") is None:
+        return None
+    return found["offset_s"] if abs(found["offset_s"]) >= MIN_OFFSET_S else 0
+
+
+def periods(shots: list[Shot], utc_offset: Callable[[float], float]) -> list[list[Shot]]:
+    """A camera's photos split into stretches in which its clock error is one and the same: at breaks of
+    days, after two weeks, and when summer time starts or ends (`utc_offset` changes), since a camera that
+    does not follow it is an hour off from then on."""
+    out: list[list[Shot]] = []
+    for s in sorted(shots, key=lambda x: x.ts):
+        if out:
+            group = out[-1]
+            if s.ts - group[-1].ts <= PERIOD_GAP_S and s.ts - group[0].ts <= PERIOD_MAX_S \
+                    and utc_offset(s.ts) == utc_offset(group[0].ts):
+                group.append(s)
+                continue
+        out.append([s])
+    return out
+
+
+class CameraClocks:
+    """The checked clocks: per camera, one result for each stretch of its photos."""
+
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+        self.rows = rows or []
+        self._by_camera: dict[str, list[dict[str, Any]]] = {}
+        for r in self.rows:
+            r["offset"] = usable_offset(r)
+            self._by_camera.setdefault(r["camera"], []).append(r)
+        for own in self._by_camera.values():
+            self._inherit(own)
+
+    @staticmethod
+    def _inherit(rows: list[dict[str, Any]]) -> None:
+        known = [r for r in rows if r["offset"] is not None]
+        for r in rows:
+            if r["offset"] is not None:
+                continue
+            near = [(max(k["start"] - r["end"], r["start"] - k["end"]), i) for i, k in enumerate(known)
+                    if k["utc_offset"] == r["utc_offset"]]
+            if not near or min(near)[0] > INHERIT_MAX_S:
+                continue
+            gap, i = min(near)
+            r.update(offset=known[i]["offset"], inherited=True,
+                     confidence=known[i]["confidence"] if gap <= INHERIT_SURE_S else "medium")
+
+    def at(self, camera: str, ts: float) -> dict[str, Any] | None:
+        """The check that covers this moment of the camera's own clock, if any."""
+        def away(r: dict[str, Any]) -> float:
+            return max(r["start"] - ts, ts - r["end"], 0.0)
+
+        rows = self._by_camera.get(camera)
+        if not rows:
+            return None
+        best = min(rows, key=away)
+        return best if away(best) <= PERIOD_GAP_S else None
+
+    def offset(self, camera: str, ts: float) -> int | None:
+        """Seconds to add to the camera's clock (None: its clock could not be checked)."""
+        r = self.at(camera, ts)
+        return r["offset"] if r else None
 
 
 def _moments(times: list[float]) -> int:

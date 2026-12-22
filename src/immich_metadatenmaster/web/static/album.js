@@ -153,8 +153,8 @@ function showResult(result) {
   if (result.skipped) parts.push(`${result.skipped} skipped (no suggestion)`);
   if (result.removed !== undefined) parts.push(`${result.removed} removed from this album`);
   if (result.remove_error) parts.push(`removing from the album failed: ${result.remove_error}`);
-  resultEl.textContent = parts.join(" · ");
-  resultEl.classList.toggle("warn", Boolean(result.remove_error));
+  resultEl.textContent = parts.join(" · ") + (result.refused ? "." + refusedText(result) : "");
+  resultEl.classList.toggle("warn", Boolean(result.remove_error || result.refused));
   resultEl.hidden = false;
 }
 

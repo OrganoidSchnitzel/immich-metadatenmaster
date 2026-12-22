@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone, tzinfo
 
 MIN_YEAR = 1900  # also scans named by date, e.g. "1987-07-01 Holiday.jpg"
 
@@ -22,6 +22,7 @@ _PATTERN = re.compile(rf"(?<!\d){_DATE}(?:{_TIME}(?:[._]?\d{{1,3}})?)?(?!\d)", r
 class NameDate:
     day: date
     time: time | None  # None: the name only contains the day
+    utc: bool = False  # Google Pixel phones name their files by UTC time
 
     @property
     def label(self) -> str:
@@ -29,6 +30,13 @@ class NameDate:
 
     def to_datetime(self) -> datetime:
         return datetime.combine(self.day, self.time or time(12, 0))
+
+    def to_local(self, zone: tzinfo) -> datetime:
+        """The (naive) local time in `zone`."""
+        dt = self.to_datetime()
+        if not self.utc or self.time is None:
+            return dt
+        return dt.replace(tzinfo=timezone.utc).astimezone(zone).replace(tzinfo=None)
 
 
 def date_from_name(file_name: str, today: date | None = None) -> NameDate | None:
@@ -43,7 +51,7 @@ def date_from_name(file_name: str, today: date | None = None) -> NameDate | None
         if not MIN_YEAR <= day.year or day > today:
             continue
         t = time(int(m["H"]), int(m["M"]), int(m["S"])) if m["H"] is not None else None
-        return NameDate(day, t)
+        return NameDate(day, t, utc=stem.upper().startswith("PXL_"))
     return None
 
 

@@ -115,7 +115,7 @@ def test_the_search_finds_the_clock_by_itself(fake, geo, trip):
         fake.assets[p].latitude, fake.assets[p].longitude = 47.5, 11.1
     run = geo.find(day())
     canon = next(c for c in run["cameras"] if c["camera"] == "Canon EOS 77D")
-    assert canon["clock"] == "detected" and canon["check"]["confidence"] == "high"
+    assert canon["clock"] == "detected" and [c["confidence"] for c in canon["checks"]] == ["high"]
     assert abs(canon["offset_s"] - 7252) <= 30
     s = geo.suggestions()
     assert all(s[c]["status"] == "ok" and s[c]["source"] == "nearby" and s[c]["lat"] == pytest.approx(47.5)
@@ -139,5 +139,5 @@ def test_no_clock_check_without_phone_photos(fake, geo):
     fake.add_photo("IMG_1.CR2", "2024-07-01T10:00:00", model="Canon EOS 77D")
     run = geo.find(day())
     canon = run["cameras"][0]
-    assert canon["clock"] == "unknown" and canon["offset_s"] == 0 and canon["check"]["confidence"] == "none"
+    assert canon["clock"] == "unknown" and canon["offset_s"] == 0 and canon["checks"][0]["offset_s"] is None
     assert next(c for c in geo.find(day(auto_clocks=False))["cameras"])["clock"] == "not checked"

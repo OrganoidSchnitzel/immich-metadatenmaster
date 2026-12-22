@@ -107,9 +107,11 @@ def parse_year_bound(text: str | None, *, end: bool) -> date | None:
 
 
 def timestamps(day: date, count: int, tz_name: str, *, spacing: timedelta = timedelta(minutes=1)) -> list[str]:
-    """ISO timestamps at noon local time, `spacing` apart so the timeline keeps the given order."""
+    """ISO timestamps from noon local time, `spacing` apart so the timeline keeps the given order (closer
+    together if they would otherwise run into the next day)."""
     tz = ZoneInfo(tz_name)
     base = datetime.combine(day, time(12, 0), tzinfo=tz)
+    spacing = min(spacing, timedelta(hours=11) / max(count, 1))
     return [(base + i * spacing).isoformat(timespec="milliseconds") for i in range(count)]
 
 

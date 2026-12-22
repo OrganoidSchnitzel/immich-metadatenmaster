@@ -7,7 +7,7 @@ services:
     # build: .   # or build it yourself from this repository
     container_name: immich-metadatenmaster
     ports:
-      - "8080:8080"   # LAN only: the UI has no login and holds an Immich API key
+      - "8080:8080"   # set a password or turn on several users in the settings if others can reach it
     volumes:
       - ./metadatenmaster-data:/data   # settings, GPX tracks, local records and the downloaded model
     environment:

@@ -10,6 +10,7 @@ const SHOWN = 48;  // photo cards per finding before "Show all"
 const chosen = new Map();
 const expanded = new Set();
 let data = null;
+let note = "";  // the outcome of the last fix
 
 function plural(n, word) { return `${n} ${word}${n === 1 ? "" : "s"}`; }
 
@@ -110,7 +111,7 @@ function render() {
   const total = data.findings.reduce((n, f) => n + f.count, 0);
   const head = `<p class="muted check-summary">Checked ${plural(data.trips.length, "trip")} on ${esc(new Date(data.created_at).toLocaleString())}.
     ${total ? `${plural(data.findings.length, "finding")} to look at.` : "Nothing (left) to fix."}</p>`;
-  resultsEl.innerHTML = head + data.trips.map((trip, n) => {
+  resultsEl.innerHTML = head + (note ? `<p class="job-result">${esc(note)}</p>` : "") + data.trips.map((trip, n) => {
     const findings = byTrip.get(n) || [];
     const cams = trip.cameras.map(c => `<span class="chip clock-${c.offset_s === null ? "unknown" : c.offset_s === 0 ? "ok" : "off"}"
         title="${esc(plural(c.photos, "photo"))} · ${esc(plural(c.moments, "moment"))} shared with phone photos">
@@ -152,11 +153,13 @@ resultsEl.addEventListener("click", async (ev) => {
     await load();
   }
   if (ev.target.closest("[data-fix]")) {
+    note = "";
     const section = box.closest("section.finding");
     section.querySelectorAll("button").forEach(b => { b.disabled = true; });
     try {
       const job = await api("POST", "/api/check/fix", { finding_id: f.id, asset_ids: [...sel] });
-      await followJob(job, section.querySelector("[data-job]"), f.title);
+      const r = await followJob(job, section.querySelector("[data-job]"), f.title);
+      note = `Fixed ${plural(r.written, "photo")} (${f.title}).${refusedText(r)} You can undo this in History.`;
       chosen.delete(f.id);
       await load();
     } catch (e) {
@@ -178,6 +181,7 @@ checkForm.addEventListener("submit", async (ev) => {
     });
     await followJob(job, document.getElementById("check-job"), "Checking");
     chosen.clear();
+    note = "";
     expanded.clear();
     await load();
   } catch (e) {

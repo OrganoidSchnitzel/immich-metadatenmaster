@@ -15,6 +15,11 @@ class ImmichError(RuntimeError):
         # The HTTP status Immich answered with (None: no answer).
         self.status = status
 
+    @property
+    def refused(self) -> bool:
+        """Immich does not let this photo be changed: it was deleted, or belongs to somebody else."""
+        return self.status in {400, 403, 404}
+
 
 @dataclass(frozen=True)
 class Person:
@@ -82,6 +87,7 @@ class Asset:
     # "timeline", "archive", "hidden" (e.g. the video half of a Live Photo) or "locked".
     visibility: str = "timeline"
     original_path: str = ""
+    owner_id: str | None = None
 
     @classmethod
     def from_api(cls, d: dict[str, Any]) -> "Asset":
@@ -102,6 +108,7 @@ class Asset:
             longitude=_float(exif.get("longitude")),
             visibility=d.get("visibility") or "timeline",
             original_path=d.get("originalPath") or "",
+            owner_id=d.get("ownerId") or None,
         )
 
     @property
@@ -173,6 +180,7 @@ class ImmichClient:
             transport=transport,
         )
         self._send_timezone = True
+        self._own_id: str | None = None
         self.set_credentials(api_key=api_key, access_token=access_token)
 
     def set_credentials(self, *, api_key: str = "", access_token: str = "") -> None:
@@ -230,6 +238,19 @@ class ImmichClient:
         return {"id": d["id"], "email": d.get("email") or "", "name": d.get("name") or "",
                 "is_admin": bool(d.get("isAdmin"))}
 
+    def is_mine(self, asset: Asset) -> bool:
+        """Whether the photo belongs to this user. Searches also find photos shared by a partner or in an
+        album, which Immich only lets their owner change. True if it cannot be told (an API key without
+        user.read)."""
+        if self._own_id is None:
+            try:
+                self._own_id = self.me()["id"]
+            except ImmichError as exc:
+                if not exc.refused and exc.status != 401:
+                    raise
+                self._own_id = ""
+        return not self._own_id or asset.owner_id is None or asset.owner_id == self._own_id
+
     def logout(self) -> None:
         """End the session of a login (its token stops working)."""
         self._request("POST", "/auth/logout")
@@ -282,8 +303,8 @@ class ImmichClient:
         return list(self.search_assets(albumIds=[album_id], withPeople=False))
 
     def album_assets(self, album_id: str) -> list[Asset]:
-        """Photos and videos of an album, sorted by file name (hidden Live Photo videos left out)."""
-        assets = (a for a in self.search_assets(albumIds=[album_id]) if a.shown)
+        """The user's photos and videos of an album, sorted by file name (hidden Live Photo videos left out)."""
+        assets = (a for a in self.search_assets(albumIds=[album_id]) if a.shown and self.is_mine(a))
         return sorted(assets, key=lambda a: a.file_name.lower())
 
     def person_assets(self, person_id: str) -> Iterator[Asset]:
@@ -314,10 +335,13 @@ class ImmichClient:
                 self._request("PUT", "/assets", json={**body, "timeZone": timezone})
                 return
             except ImmichError as exc:
-                # Older Immich versions do not know the timeZone field.
-                if " 400:" not in str(exc):
+                if exc.status != 400:
                     raise
+                # Older Immich versions do not know the timeZone field. (A photo that may not be changed is
+                # refused with 400 as well: then this fails again, and time zones stay on.)
+                self._request("PUT", "/assets", json=body)
                 self._send_timezone = False
+                return
         self._request("PUT", "/assets", json=body)
 
     def set_location(self, asset_ids: list[str], latitude: float, longitude: float) -> None:

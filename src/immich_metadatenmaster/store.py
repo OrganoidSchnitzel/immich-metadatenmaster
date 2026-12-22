@@ -417,6 +417,30 @@ class Store:
                                     "ON b.id = c.batch_id WHERE b.kind = 'date' AND b.undone_at IS NULL").fetchall()
         return {r[0] for r in rows}
 
+    def clock_corrected(self) -> dict[str, dict[str, Any]]:
+        """Photos whose capture time this tool corrected by the camera's clock offset, or set to the local time
+        of the place (and not undone), with their state before: what the camera's clock had said."""
+        with self._lock:
+            rows = self._db.execute("SELECT c.asset_id, c.old FROM change c JOIN change_batch b ON b.id = c.batch_id "
+                                    "WHERE b.kind = 'date' AND b.source IN ('clock', 'localtime') "
+                                    "AND b.undone_at IS NULL ORDER BY b.id DESC").fetchall()
+        return {aid: json.loads(old) for aid, old in rows}  # the earliest change wins
+
+    def zoneless_ids(self) -> set[str]:
+        """Photos without a time zone whose previous date an undo put back: Immich notes "UTC" for them."""
+        with self._lock:
+            rows = self._db.execute("SELECT c.asset_id, c.old FROM change c JOIN change_batch b ON b.id = c.batch_id "
+                                    "WHERE b.kind = 'date' AND b.undone_at IS NOT NULL").fetchall()
+        return {aid for aid, old in rows if json.loads(old).get("time_zone") is None}
+
+    def no_time_ids(self) -> set[str]:
+        """Photos dated with this tool without a time of day (a known year, an estimate …): they were written
+        around noon, which says nothing about when they were taken."""
+        with self._lock:
+            rows = self._db.execute("SELECT asset_id FROM dated WHERE source IN ('manual', 'estimate') "
+                                    "OR (source = 'filename' AND label NOT LIKE '%:%')").fetchall()
+        return {r[0] for r in rows}
+
     def _scan_written(self, kind: str, changes: list[tuple[str, str, dict[str, Any], dict[str, Any]]]) -> None:
         """Keep the library overview right after a write (called inside a transaction)."""
         if kind == "location":

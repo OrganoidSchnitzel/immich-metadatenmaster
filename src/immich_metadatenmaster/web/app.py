@@ -216,7 +216,9 @@ def _local(text: str | None, tz: ZoneInfo) -> datetime | None:
 
 def safe_next(target: str | None) -> str:
     """Where to go after logging in: only paths on this site."""
-    if not target or not target.startswith("/") or target.startswith(("//", "/\\", "/login")):
+    # Browsers drop tabs and line breaks from URLs: "/<tab>/example.com" would become "//example.com".
+    if not target or not target.isprintable() or not target.startswith("/") \
+            or target.startswith(("//", "/\\", "/login")):
         return "/"
     return target
 
@@ -869,6 +871,8 @@ def create_app(guesser: AgeGuesser | None = None, *, settings: Settings | None =
                 return first
             second = guesser.apply_estimates(rest, remove_from_album=album, progress=progress)
             merged = {k: first.get(k, 0) + second.get(k, 0) for k in ("written", "skipped")}
+            if "refused" in first or "refused" in second:
+                merged["refused"] = first.get("refused", 0) + second.get("refused", 0)
             if "removed" in first or "removed" in second:
                 merged["removed"] = first.get("removed", 0) + second.get("removed", 0)
             if "remove_error" in first or "remove_error" in second:
@@ -1244,7 +1248,14 @@ def create_app(guesser: AgeGuesser | None = None, *, settings: Settings | None =
         if not guesser.history.undoable(batch):
             raise bad_request(ValueError("This change cannot be undone."))
         # Not cancellable: removing locations needs its second step, waiting for Immich, to finish.
-        return submit("undo", lambda progress: guesser.history.undo(batch_id, progress=progress),
+        lib = library()
+
+        def run(progress: Callable[[int, int], None]) -> dict[str, Any]:
+            result = guesser.history.undo(batch_id, progress=progress)
+            lib.refresh([c["asset_id"] for c in batch["changes"]])
+            return result
+
+        return submit("undo", run,
                       label="Undoing a change", meta={"page": "history"}, cancellable=False).to_dict()
 
     @app.get("/api/jobs")
@@ -1299,8 +1310,8 @@ def _probe(client: ImmichClient, reach_only: bool = False) -> dict[str, Any]:
                 fn()
                 checks.append({"label": label, "ok": True, "detail": ""})
             except ImmichError as exc:
-                detail = "the API key lacks this permission" if " 403:" in str(exc) else \
-                    "wrong API key" if " 401:" in str(exc) else str(exc)
+                detail = "the API key lacks this permission" if exc.status == 403 else \
+                    "wrong API key" if exc.status == 401 else str(exc)
                 checks.append({"label": label, "ok": False, "detail": detail})
     finally:
         client.close()

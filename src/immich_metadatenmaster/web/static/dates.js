@@ -158,7 +158,7 @@ vApply.addEventListener("click", async () => {
     const job = await api("POST", "/api/versions/apply", { asset_ids: ids });
     const r = await followJob(job, vJob);
     vResult.textContent = `Wrote ${r.written} date${r.written === 1 ? "" : "s"}` +
-      (r.locations ? ` and ${r.locations} location${r.locations === 1 ? "" : "s"}` : "") + ".";
+      (r.locations ? ` and ${r.locations} location${r.locations === 1 ? "" : "s"}` : "") + "." + refusedText(r);
     vResult.hidden = false;
   } catch (e) {
     if (!e.cancelled) alert(e.message);

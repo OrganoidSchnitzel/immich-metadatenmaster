@@ -91,7 +91,7 @@ def _period_range(month: str) -> tuple[datetime, datetime]:
 
 def _missing(exc: ImmichError) -> bool:
     """Immich answers 400 ("Not found or no asset.read access") or 404 for deleted assets."""
-    return " 400:" in str(exc) or " 404:" in str(exc)
+    return exc.status in {400, 404}
 
 
 class LibraryScan:
@@ -112,7 +112,8 @@ class LibraryScan:
         for page in self.immich.search_pages(size=1000):
             for a in page:
                 # Hidden Live Photo videos follow their photo; locked photos stay private.
-                if a.shown and a.type in TYPES:
+                # A partner's photos show up in searches, but only they can change them.
+                if a.shown and a.type in TYPES and self.immich.is_mine(a):
                     flags = flags_of(a, location_needed=a.id not in no_location, date_written=a.id in written)
                     rows[a.id] = (a.id, month_of(a), flags, a.file_name, a.type)
             seen += len(page)
@@ -138,6 +139,21 @@ class LibraryScan:
             y["months"].append({"month": month, "label": period_label(month), **months[month]})
         totals = {k: sum(y[k] for y in years.values()) for k in keys}
         return {"scanned_at": info["scanned_at"], **totals, "years": list(years.values())}
+
+    def refresh(self, asset_ids: list[str]) -> None:
+        """Bring the numbers up to date for photos changed in a way the store cannot follow (an undo)."""
+        if not self.store.get_value(KV_KEY):
+            return
+        no_location, written = self._known()
+        updates: dict[str, tuple[int, str]] = {}
+        for aid in asset_ids:
+            try:
+                a = self.immich.asset(aid)
+            except ImmichError:
+                continue  # the next scan tells
+            updates[aid] = (flags_of(a, location_needed=aid not in no_location, date_written=aid in written),
+                            month_of(a))
+        self.store.update_scan(updates)
 
     def list_assets(self, album_id: str) -> list[Asset]:
         """The photos of a list (e.g. no capture date in July 2019), read fresh from Immich and sorted by
