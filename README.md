@@ -118,6 +118,10 @@ handles this by itself:
     photos; each pair votes for an offset. This needs Immich's machine learning (on by default); without
     it, only the times are compared.
 
+  Each stretch of time is checked on its own (split at breaks of two days and when summer time starts or
+  ends), because a camera that does not follow summer time is right in January and an hour off in July.
+  Photos whose time this tool already corrected are left out and never corrected twice.
+
   An offset found with high or medium confidence is used for the search. **Camera clocks** (in step 3)
   shows for each camera what was found, how sure it is and why.
 - **Times are corrected when writing** for cameras whose offset was found with *high* confidence (or that
@@ -125,7 +129,7 @@ handles this by itself:
   Photos without a time zone get the corrected time in the **local time of the place** (looked up from
   the location, offline), e.g. `13:45 America/Denver` for a camera still on German time in Colorado.
   Untick it per camera to write only the locations. Both parts can be undone in History.
-- **Your own value wins:** type an offset for a camera (e.g. `+1:00:00` if it was an hour behind) and
+- **Your own value wins** (for this search only: tracks, time range and album): type an offset for a camera (e.g. `+1:00:00` if it was an hour behind) and
   search again; *use automatic* goes back. **Photo pair…** works one out for you: pick a photo of that
   camera, then the phone photo showing the same moment. If a camera's photos would fit the tracks much
   better with its clock shifted by whole hours, the table says so (**Shift by −2 h and search again**).
@@ -135,8 +139,8 @@ handles this by itself:
 ## Check & fix
 
 Finds mistakes in the dates and locations **already in Immich** – your own, or written earlier with
-this tool and a wrong camera clock – and suggests a fix for each. Choose what to check (the days of
-your GPX tracks and/or a time range) and click **Check**. The results are grouped by trip and camera:
+this tool and a wrong camera clock – and suggests a fix for each. Choose what to check (the whole days
+of your GPX tracks and/or a time range) and click **Check**. The results are grouped by trip and camera:
 
 | Finding | Fix |
 |---|---|
@@ -240,7 +244,10 @@ description, for example:
 - **Light or dark:** the UI follows your system; the moon/sun button in the top bar switches it (remembered
   per browser). On narrow screens the menu opens with the ☰ button.
 - **Google Pixel** phones name their files by UTC time (`PXL_20240701_082005123.jpg` for 10:20 in
-  Berlin). Such names count as matching the date in Immich.
+  Berlin). Such names count as matching the date in Immich, and are converted when a date is taken from them.
+- **Shared photos:** Immich lets only the owner of a photo change it. Photos a partner or an album shares
+  with you are therefore not listed, but a partner's phone photos do help to check your camera's clock and
+  to find locations. If Immich refuses a single photo (e.g. deleted meanwhile), the others are still written.
 - **Password:** set one under *Settings → Password* (or with `UI_PASSWORD`) if others can reach the
   tool. Browsers stay logged in for 30 days; a new password logs out all other browsers.
 
@@ -316,8 +323,9 @@ The first visit opens the setup page:
 
 1. In Immich, open *Account Settings → API Keys* and create a key. Either give it all permissions
    or these: `album.read`, `albumAsset.delete`, `asset.read`, `asset.view`, `asset.download`,
-   `asset.update`, `face.read`, `person.read`, `person.update`, `tag.create`, `tag.asset`, and
-   optionally `asset.statistics` (for the progress bar of the library scan).
+   `asset.update`, `face.read`, `person.read`, `person.update`, `tag.create`, `tag.asset`,
+   `user.read` (to tell your photos from those a partner shares with you), and optionally
+   `asset.statistics` (for the progress bar of the library scan).
 2. Paste the URL and the key, click **Test connection**, then **Save**.
 
 You can change everything later under **Settings**. The settings, the tool's records and the

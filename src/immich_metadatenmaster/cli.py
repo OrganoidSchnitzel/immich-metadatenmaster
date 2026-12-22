@@ -163,7 +163,8 @@ def cmd_geotag(args: argparse.Namespace, settings: Settings) -> None:
         camera_offsets[name.strip()] = _parse_offset(value)
     opts = GeoOptions(track_ids=track_ids or None, album_id=album, camera_tz=camera_tz, camera_offsets=camera_offsets,
                       use_photo_tz=not args.ignore_photo_tz, offset_s=_parse_offset(args.offset),
-                      tolerance_min=args.tolerance, max_gap_min=args.max_gap, use_nearby=not args.no_nearby)
+                      tolerance_min=args.tolerance, max_gap_min=args.max_gap, use_nearby=not args.no_nearby,
+                      auto_clocks=not args.no_clock_check)
     try:
         run = geo.find(opts, progress=_progress("Searching"))
     except ValueError as exc:
@@ -173,6 +174,13 @@ def cmd_geotag(args: argparse.Namespace, settings: Settings) -> None:
                 else f"–  {s.get('reason', '')}")
         print(f"{s['file_name'][:40]:40} {(s['local'] or '')[:19]:19}  {line}")
     print(f"{run['suggested']} of {run['candidates']} photos without a location have a suggestion.")
+    if run["clock_note"]:
+        print(run["clock_note"])
+    for c in run["cameras"]:
+        for k in c["checks"]:
+            if k["offset_s"]:
+                print(f"Clock of {c['camera']} on {k['start'][:10]}: {k['offset_s']:+d} s added to its times "
+                      f"({k['confidence']} confidence; --camera-offset to override, --no-clock-check to switch off).")
     for h in run.get("hints", []):
         camera = h["camera"] or "an unknown camera"
         print(f"Hint: {h['matches']} photos of {camera} would fit the tracks with the clock shifted by "
@@ -253,9 +261,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--tolerance", type=float, default=10, help="minutes before/after the track (default 10)")
     p.add_argument("--max-gap", type=float, default=15, help="bridge recording pauses up to this many minutes")
     p.add_argument("--no-nearby", action="store_true", help="do not use nearby photos with a location")
+    p.add_argument("--no-clock-check", action="store_true",
+                   help="do not work out the cameras' clock offsets from phone photos of the same moments")
     p.add_argument("--album", help="only photos in this album (name or id)")
     p.add_argument("--apply", action="store_true", help="write the suggestions to Immich right away")
-    p.add_argument("--fix-time", action="store_true", help="with --apply and --offset: also correct the photo times")
+    p.add_argument("--fix-time", action="store_true",
+                   help="with --apply: also correct the photo times by the clock offsets given or found")
     p.add_argument("--local-time", action="store_true",
                    help="with --apply: write the times of photos without a time zone as the local time of the place")
     p.set_defaults(fn=cmd_geotag)

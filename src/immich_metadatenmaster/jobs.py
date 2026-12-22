@@ -78,7 +78,7 @@ class JobManager:
                 job.status = "done"
             except JobCancelled:
                 job.status, job.error = "cancelled", "Cancelled"
-            except Exception as exc:
+            except (Exception, SystemExit) as exc:  # SystemExit: the age model is not installed
                 log.exception("Job %s (%s) failed", job.id, kind)
                 job.error = str(exc) or exc.__class__.__name__
                 job.status = "failed"

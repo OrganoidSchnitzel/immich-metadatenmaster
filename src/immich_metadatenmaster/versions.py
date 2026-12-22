@@ -15,8 +15,8 @@ from zoneinfo import ZoneInfo
 
 from .config import Settings
 from .geotag import sibling_key
-from .history import History, iana_name, zone_of
-from .immich import Asset, ImmichClient
+from .history import History, Refusals, iana_name, zone_of
+from .immich import Asset, ImmichClient, ImmichError
 from .service import tag_assets
 from .store import Store
 
@@ -69,7 +69,8 @@ class VersionDates:
                 for a in self.immich.search_assets(originalFileName=word, withPeople=False):
                     found[a.id] = a
             pool = list(found.values())
-        return sorted((a for a in pool if a.shown and is_version(a.file_name)), key=lambda a: a.file_name.lower())
+        return sorted((a for a in pool if a.shown and is_version(a.file_name) and self.immich.is_mine(a)),
+                      key=lambda a: a.file_name.lower())
 
     @staticmethod
     def _originals(version: Asset, candidates: list[Asset]) -> tuple[list[Asset], str]:
@@ -147,19 +148,24 @@ class VersionDates:
         old = self.history.snapshots(todo)
         dates: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         places: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+        refusals = Refusals()
         try:
             for i, aid in enumerate(todo):
                 s = stored[aid]
                 name, before = old.get(aid, ("", {}))
                 name = name or s["file_name"]
-                self.immich.set_date([aid], s["stamp"], s["time_zone"])
+                progress(i, len(todo))
+                try:
+                    self.immich.set_date([aid], s["stamp"], s["time_zone"])
+                except ImmichError as exc:
+                    refusals.add(aid, exc)
+                    continue
                 dates.append((aid, name, before, {"date": s["stamp"], "time_zone": s["time_zone"],
                                                   "from": s["original_name"]}))
                 if s.get("latitude") is not None:
                     self.immich.set_location([aid], s["latitude"], s["longitude"])
                     places.append((aid, name, before, {"latitude": s["latitude"], "longitude": s["longitude"],
                                                        "source": "sibling", "detail": s["original_name"]}))
-                progress(i + 1, len(todo))
         finally:
             date_tag, place_tag = self._tag_value("Date/From original"), self._tag_value("Location/Same-name file")
             self.history.log("date", "original", "Dates copied from originals", date_tag, dates)
@@ -167,7 +173,9 @@ class VersionDates:
             tag_assets(self.immich, date_tag, [c[0] for c in dates])
             tag_assets(self.immich, place_tag, [c[0] for c in places])
             self.store.delete_suggestions(TABLE, [c[0] for c in dates])
-        return {"written": len(dates), "locations": len(places), "skipped": len(asset_ids) - len(dates)}
+        progress(len(todo), len(todo))
+        return {"written": len(dates), "locations": len(places), "skipped": len(asset_ids) - len(todo),
+                **refusals.result(len(dates))}
 
     def _tag_value(self, name: str) -> str | None:
         return f"{self.settings.tag_root}/{name}" if self.settings.tag_root else None

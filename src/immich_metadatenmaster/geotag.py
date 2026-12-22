@@ -11,7 +11,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tzfpy import get_tz
@@ -19,7 +19,7 @@ from tzfpy import get_tz
 from . import clocks
 from .config import Settings
 from .gpx import GpxError, ParsedGpx, Track, TrackPoint, distance_m, parse_gpx, simplify, total_distance_m, with_times
-from .history import History, iana_name, zone_of
+from .history import History, Refusals, iana_name, zone_of
 from .immich import Asset, ImmichClient, ImmichError
 from .service import tag_assets
 from .store import Store
@@ -108,15 +108,10 @@ class GeoOptions:
     include_located: bool = False
     # Work out the clock offset of cameras not in camera_offsets from photos of the same moments.
     auto_clocks: bool = True
-    # Filled in by the search: offsets found that way (camera -> seconds).
-    detected_offsets: dict[str, int] = field(default_factory=dict)
 
     def offset_for(self, camera: str) -> int:
-        if not camera:
-            return self.offset_s
-        if camera in self.camera_offsets:
-            return self.camera_offsets[camera]
-        return self.detected_offsets.get(camera, self.offset_s)
+        """The offset entered for this camera (or for all)."""
+        return self.camera_offsets.get(camera, self.offset_s) if camera else self.offset_s
 
     def to_dict(self) -> dict[str, Any]:
         return {**{k: v for k, v in self.__dict__.items() if k not in {"start", "end"}},
@@ -162,6 +157,15 @@ def photo_instant(asset: Asset, camera_tz: ZoneInfo, use_photo_tz: bool) -> date
     return asset.taken_at
 
 
+def _as_it_was(asset: Asset, old: dict[str, Any], zoneless: bool) -> Asset:
+    """The photo with the capture time it had before a change (see history.snapshot)."""
+    def parse(text: str | None) -> datetime | None:
+        return datetime.fromisoformat(text) if text else None
+
+    return replace(asset, taken_at=parse(old.get("taken_at")), local_datetime=parse(old.get("local")),
+                   time_zone=None if zoneless else old.get("time_zone"))
+
+
 def _confidence(match: dict[str, Any]) -> str:
     source, diff = match["source"], match["time_diff_s"]
     if source in {"sibling", "map"}:
@@ -184,17 +188,8 @@ def _merge(windows: list[tuple[datetime, datetime]]) -> list[tuple[datetime, dat
     return out
 
 
-# A detected clock offset smaller than this is measuring noise, not a wrong clock.
-MIN_OFFSET_S = clocks.MATCH_S
-# Detected offsets with this confidence are used for the search.
-USABLE_CONFIDENCE = {"high", "medium"}
-
-
-def usable_offset(found: dict[str, Any]) -> int | None:
-    """The offset of a clock check result, if it is sure enough and big enough to matter (0 for a right clock)."""
-    if found.get("confidence") not in USABLE_CONFIDENCE or found.get("offset_s") is None:
-        return None
-    return found["offset_s"] if abs(found["offset_s"]) >= MIN_OFFSET_S else 0
+class TooManyPhotos(ValueError):
+    pass
 
 
 class GeoTagger:
@@ -291,35 +286,51 @@ class GeoTagger:
 
         scopes, whole_album = self._scopes(opts, tracks, tol)
         slack = _TZ_SLACK + largest_offset + tol + timedelta(minutes=opts.nearby_min)
-        fetch = _merge([(a - slack, b + slack) for a, b in scopes])
-
         assets: dict[str, Asset] = {}
+        fetch: list[tuple[datetime, datetime]] = []
+        check_clocks, clock_note = opts.auto_clocks, ""
         if whole_album:
             assets = {a.id: a for a in self.immich.album_all_assets(opts.album_id)}  # type: ignore[arg-type]
             progress(1, 1)
-        for i, (a, b) in enumerate(fetch):
-            for asset in self.immich.assets_taken_between(a, b, opts.album_id):
-                assets[asset.id] = asset
-            if len(assets) > MAX_ASSETS:
-                raise ValueError(f"More than {MAX_ASSETS} photos in this time span. Select fewer tracks "
-                                 "or a shorter range.")
-            progress(i + 1, len(fetch))
+        elif check_clocks:
+            # A day more on both sides: photos of a clock that is that far off, and what shows that it is.
+            try:
+                wide = slack + timedelta(seconds=clocks.SPAN_S)
+                assets, fetch = self._read(scopes, wide, opts.album_id, progress)
+            except TooManyPhotos:
+                check_clocks, clock_note = False, "Too many photos around this time to check the camera clocks."
+        if not whole_album and not fetch:
+            assets, fetch = self._read(scopes, slack, opts.album_id, progress)
         if len(assets) > MAX_ASSETS:
             raise ValueError(f"More than {MAX_ASSETS} photos in this album.")
         # Live Photo videos are hidden in Immich and follow their photo; locked photos stay private.
         assets = {aid: a for aid, a in assets.items() if a.shown}
 
-        clock_results: dict[str, dict[str, Any]] = {}
-        if opts.auto_clocks:
-            cameras = {a.camera for a in assets.values() if a.camera and not a.has_location
+        self.forget_utc(assets.values())
+        # Only the owner of a photo can change it; a partner's photos still help as references.
+        own = {aid for aid, a in assets.items() if self.immich.is_mine(a)}
+        corrected, no_time = set(self.store.clock_corrected()), self.store.no_time_ids()
+        checked = clocks.CameraClocks()
+        if check_clocks:
+            cameras = {a.camera for a in assets.values() if a.id in own and a.camera and not a.has_location
                        and not clocks.is_phone(a.camera_make, a.camera_model) and a.camera not in opts.camera_offsets}
             if cameras:
-                found = self.estimate_clocks(scopes if not whole_album else self._span_of(assets.values()), cam_tz,
-                                             opts.use_photo_tz, cameras=cameras,
-                                             only_ids=set(assets) if opts.album_id else None)
-                clock_results = {c["camera"]: c for c in found["cameras"]}
-                opts = replace(opts, detected_offsets={
-                    name: off for name, c in clock_results.items() if (off := usable_offset(c)) is not None})
+                try:
+                    checked = self.check_camera_clocks(
+                        scopes, cam_tz, opts.use_photo_tz, lambda a: a.camera in cameras,
+                        around=[a for a in assets.values() if a.camera in cameras] if whole_album else None,
+                        assets=None if opts.album_id else assets)[0]
+                except TooManyPhotos:
+                    clock_note = "Too many photos around this time to check the camera clocks."
+
+        def offset_of(a: Asset, raw: datetime) -> int:
+            """What to add to the photo's clock time: nothing if this tool corrected it before."""
+            if a.id in corrected:
+                return 0
+            if a.camera and a.camera in opts.camera_offsets:
+                return opts.camera_offsets[a.camera]
+            found = checked.offset(a.camera, raw.timestamp())
+            return opts.offset_s if found is None else found
 
         def in_scope(t: datetime) -> bool:
             return whole_album or any(a <= t <= b for a, b in scopes)
@@ -329,19 +340,25 @@ class GeoTagger:
         with_location: list[tuple[float, Asset]] = []
         # Unlocated photos with their corrected time and their camera's own clock time.
         unlocated: list[tuple[Asset, datetime, datetime]] = []
+        offsets: dict[str, int] = {}
+        real: dict[str, datetime] = {}  # when each photo was taken, as far as known
         for a in assets.values():
             t = photo_instant(a, cam_tz, opts.use_photo_tz)
             if t is None:
                 continue
+            offsets[a.id] = offset_of(a, t)
+            real[a.id] = t + timedelta(seconds=offsets[a.id])
             if a.has_location:
                 by_key.setdefault(sibling_key(a.file_name), []).append(a)
                 with_location.append((t.timestamp(), a))
-            elif a.id not in skip:
-                unlocated.append((a, t + timedelta(seconds=opts.offset_for(a.camera)), t))
+            elif a.id not in skip and a.id in own:
+                unlocated.append((a, t + timedelta(seconds=offsets[a.id]), t))
         with_location.sort(key=lambda x: x[0])
-        located = _Located([ts for ts, _ in with_location], [a for _, a in with_location])
+        # By their corrected times: some photos of a camera may be corrected already, others not.
+        by_time = sorted(((ts + offsets[a.id], a) for ts, a in with_location), key=lambda x: x[0])
+        located = _Located([ts for ts, _ in by_time], [a for _, a in by_time])
         by_camera: dict[str, _Located] = {}
-        for ts, a in with_location:
+        for ts, a in by_time:
             if a.camera:
                 cam = by_camera.setdefault(a.camera, _Located())
                 cam.instants.append(ts)
@@ -354,16 +371,18 @@ class GeoTagger:
         results: dict[str, dict[str, Any]] = {}
         sources: Counter[str] = Counter()
         steps = len(fetch) + len(candidates)
-        for i, (a, t, raw) in enumerate(candidates):
-            item = self._base(a, t, opts, cam_tz)
-            match = (self._sibling(a, by_key) if opts.use_siblings else None) \
-                or self._on_tracks(t, tracks, tol, max_gap) \
-                or (self._nearby(a, t, raw, located, by_camera, window) if opts.use_nearby else None)
+        for i, (a, t, _) in enumerate(candidates):
+            item = self._base(a, t, opts, cam_tz, offsets[a.id])
+            timed = a.id not in no_time
+            match = (self._sibling(a, by_key, real, corrected) if opts.use_siblings else None) \
+                or (self._on_tracks(t, tracks, tol, max_gap) if timed else None) \
+                or (self._nearby(a, t, located, by_camera, window) if opts.use_nearby and timed else None)
             if match:
                 item.update(match, status="ok", confidence=_confidence(match))
                 sources[match["source"]] += 1
             else:
-                item.update(status="no_match", reason=self._reason(t, tracks, opts.use_nearby))
+                item.update(status="no_match", reason=self._reason(t, tracks, opts.use_nearby) if timed
+                            else "Dated with this tool without a time of day.")
             results[a.id] = item
             progress(len(fetch) + i + 1, steps)
 
@@ -374,8 +393,8 @@ class GeoTagger:
             placed = self._placed_by_hand(with_location)
             for ts, a in with_location:
                 raw = datetime.fromtimestamp(ts, timezone.utc)
-                t = raw + timedelta(seconds=opts.offset_for(a.camera))
-                if a.id in skip or not in_scope(t):
+                t = raw + timedelta(seconds=offsets[a.id])
+                if a.id in skip or a.id not in own or a.id in no_time or not in_scope(t):
                     continue
                 # Only the tracks can say a location is wrong: other photos may share the same wrong one
                 # (e.g. a whole day placed at one point on the map). Phones record their own position:
@@ -397,7 +416,7 @@ class GeoTagger:
                                     TrackPoint(match["lat"], match["lon"])) < RELOCATE_MIN_M:
                         match, keep = None, "matches the track"
                 # Without a track position, the time was not used, so it is not corrected either.
-                item = self._base(a, t if match else raw, opts, cam_tz, correct_time=match is not None)
+                item = self._base(a, t if match else raw, opts, cam_tz, offsets[a.id] if match else 0)
                 item.update(current_lat=a.latitude, current_lon=a.longitude)
                 if match:
                     item.update(match, status="ok", confidence=_confidence(match))
@@ -408,24 +427,17 @@ class GeoTagger:
                 located_listed += 1
 
         self.store.save_suggestions(TABLE, results, replace_all=True)
-        cameras = self._camera_stats(unlocated, candidates, results, opts)
-        self._located_stats(cameras, results, opts)
-        phones = {a.camera for a in assets.values() if a.camera and clocks.is_phone(a.camera_make, a.camera_model)}
-        for c in cameras:
-            found = clock_results.get(c["camera"])
-            c["clock"] = "set" if c["camera"] in opts.camera_offsets else "detected" \
-                if c["camera"] in opts.detected_offsets else "unknown" if found else "phone" \
-                if c["camera"] in phones else "not checked"
-            if found:
-                c["check"] = {k: found[k] for k in ("offset_s", "confidence", "moments", "pairs_found",
-                                                    "pairs_agreeing", "examples")}
+        cameras = self._camera_stats(unlocated, candidates, results, offsets)
+        self._located_stats(cameras, results)
+        self._clock_stats(cameras, unlocated, candidates, opts, checked, corrected)
         run = {
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "options": opts.to_dict(),
             "track_ids": [tid for tid, _, _ in tracks],
             "searched": len(assets), "with_location": len(located.assets), "candidates": len(candidates),
             "suggested": sum(sources.values()), "sources": dict(sources), "hints": hints, "cameras": cameras,
-            "whole_album": whole_album, "located_listed": located_listed, "relocated": relocated,
+            "clock_note": clock_note, "whole_album": whole_album,
+            "located_listed": located_listed, "relocated": relocated,
             "no_location_needed": sum(1 for a in assets.values() if a.id in skip),
             "located": [[round(a.latitude, 6), round(a.longitude, 6)] for a in located.assets[:3000]
                         if a.latitude is not None and a.longitude is not None],
@@ -433,8 +445,7 @@ class GeoTagger:
         self.store.set_value(RUN_KEY, run)
         return {k: v for k, v in run.items() if k != "located"}
 
-    def _base(self, a: Asset, t: datetime, opts: GeoOptions, cam_tz: ZoneInfo, *,
-              correct_time: bool = True) -> dict[str, Any]:
+    def _base(self, a: Asset, t: datetime, opts: GeoOptions, cam_tz: ZoneInfo, offset: int) -> dict[str, Any]:
         item: dict[str, Any] = {
             "file_name": a.file_name, "type": a.type, "camera": a.camera,
             "local": a.local_datetime.isoformat() if a.local_datetime else None,
@@ -442,8 +453,7 @@ class GeoTagger:
         }
         if looks_like_screenshot(a):
             item["screenshot"] = True
-        offset = opts.offset_for(a.camera)
-        if offset and correct_time:
+        if offset:
             # The corrected capture time, in the photo's own zone if it has one, else the camera zone.
             own = a.time_zone if opts.use_photo_tz and zone_of(a.time_zone) else None
             zone = zone_of(own) or cam_tz
@@ -453,13 +463,17 @@ class GeoTagger:
         return item
 
     @staticmethod
-    def _sibling(a: Asset, by_key: dict[str, list[Asset]]) -> dict[str, Any] | None:
+    def _sibling(a: Asset, by_key: dict[str, list[Asset]], real: dict[str, datetime],
+                 corrected: set[str]) -> dict[str, Any] | None:
         """Another version of the same shot that has a location: same name, same camera clock time.
 
         The camera clock time (not the instant) is compared: a RAW file without a time zone and its JPEG
-        export with one show the same clock time, while Immich may store instants hours apart.
+        export with one show the same clock time, while Immich may store instants hours apart. Only if this
+        tool corrected the time of one of the two, their real times are compared.
         """
         def apart(other: Asset) -> timedelta:
+            if (a.id in corrected) != (other.id in corrected):
+                return abs(real[a.id] - real[other.id])
             if a.local_datetime is None or other.local_datetime is None:
                 return timedelta.max
             return abs(a.local_datetime - other.local_datetime)
@@ -496,50 +510,56 @@ class GeoTagger:
         return _merge(scopes), whole_album
 
     def check_clocks(self, opts: GeoOptions, progress: Progress = _noop) -> dict[str, Any]:
-        """For each camera that stores no time zone, work out its clock offset by comparing its photos with
-        photos whose clock is right (phones), in the search's time span and a day around it. Writes nothing."""
-        cam_tz = ZoneInfo(opts.camera_tz)
+        """For each camera, work out its clock offset by comparing its photos with photos whose clock is right
+        (phones), in the search's time span and a day around it. Writes nothing."""
         tracks = self._load_tracks(opts.track_ids) if opts.use_tracks else []
         scopes, whole_album = self._scopes(opts, tracks, timedelta(minutes=opts.tolerance_min))
-        album_ids: set[str] | None = None
-        if opts.album_id:
-            album = self.immich.album_all_assets(opts.album_id)
-            album_ids = {a.id for a in album}
-            if whole_album:
-                if not any(a.taken_at for a in album):
-                    raise ValueError("No photos with a date in this album.")
-                scopes = self._span_of(album)
-        result = self.estimate_clocks(scopes, cam_tz, opts.use_photo_tz, only_ids=album_ids, progress=progress)
-        for c in result["cameras"]:
+        album = self.immich.album_all_assets(opts.album_id) if opts.album_id else []
+        if whole_album and not any(a.taken_at for a in album):
+            raise ValueError("No photos with a date in this album.")
+        ids = {a.id for a in album}
+        checked, info = self.check_camera_clocks(
+            scopes, ZoneInfo(opts.camera_tz), opts.use_photo_tz,
+            lambda a: not ids or a.id in ids, around=album if whole_album else None,
+            progress=progress)
+        for c in checked.rows:
             c["current_s"] = opts.offset_for(c["camera"])
-        return result
+        return {"cameras": checked.rows, **info}
 
-    @staticmethod
-    def _span_of(assets: Any) -> list[tuple[datetime, datetime]]:
-        instants = [a.taken_at for a in assets if a.taken_at]
-        return [(min(instants), max(instants))] if instants else []
+    def check_camera_clocks(self, scopes: list[tuple[datetime, datetime]], cam_tz: ZoneInfo, use_photo_tz: bool,
+                            wanted: Callable[[Asset], bool], *, around: list[Asset] | None = None,
+                            assets: dict[str, Asset] | None = None, recheck: str = "", progress: Progress = _noop
+                            ) -> tuple[clocks.CameraClocks, dict[str, Any]]:
+        """The clock offsets of cameras in these time spans, from phone photos of the same moments in the spans
+        and a day around them.
 
-    def estimate_clocks(self, scopes: list[tuple[datetime, datetime]], cam_tz: ZoneInfo, use_photo_tz: bool, *,
-                        cameras: set[str] | None = None, only_ids: set[str] | None = None,
-                        assets: dict[str, Asset] | None = None, progress: Progress = _noop) -> dict[str, Any]:
-        """The clock offsets of the cameras (all, or the given ones) whose photos lie in these time spans, from
-        photos of the same moments by phones in the spans and a day around them. `only_ids` limits the cameras'
-        photos (e.g. to an album); `assets` are the photos already read (else they are read here)."""
+        `wanted` tells whose clocks to check. `around` are photos to check around instead of the spans;
+        `assets` are the photos already read for the spans (else they are read here). Photos whose time this
+        tool corrected count with what the camera's clock had said; with `recheck`, their present times are
+        checked too, as a camera of their own (its name with this added). Raises TooManyPhotos.
+        """
         span = timedelta(seconds=clocks.SPAN_S) + _TZ_SLACK
+        if around is not None:
+            scopes = [(a.taken_at, a.taken_at) for a in around if a.taken_at]
         windows = _merge([(a - span, b + span) for a, b in scopes])
         if assets is None:
             assets = {}
             for i, (a, b) in enumerate(windows):
                 assets.update((x.id, x) for x in self.immich.assets_taken_between(a, b))  # all cameras
                 if len(assets) > MAX_ASSETS:
-                    raise ValueError(f"More than {MAX_ASSETS} photos in this time span. Use a shorter range.")
+                    raise TooManyPhotos(f"More than {MAX_ASSETS} photos in this time span. Use a shorter range.")
                 progress(i + 1, len(windows) + 1)
 
+        self.forget_utc(assets.values())
+        # Times written with this tool say nothing about a camera's clock.
+        corrected = self.store.clock_corrected()
+        written = self.store.date_written_ids() - corrected.keys()
+        zoneless = self.store.zoneless_ids()
         refs: list[clocks.Shot] = []
         cams: dict[str, list[clocks.Shot]] = {}
         devices: dict[str, dict[str, Any]] = {}
         for a in assets.values():
-            if not a.shown or a.local_datetime is None or not a.camera:
+            if not a.shown or a.local_datetime is None or not a.camera or a.id in written:
                 continue
             local = a.local_datetime.isoformat()
             phone = clocks.is_phone(a.camera_make, a.camera_model)
@@ -549,12 +569,18 @@ class GeoTagger:
                 t = photo_instant(a, cam_tz, True)
                 if t is not None:
                     refs.append(clocks.Shot(a.id, a.file_name, a.camera, t.timestamp(), local))
-            elif a.type == "IMAGE" and (only_ids is None or a.id in only_ids) \
-                    and (cameras is None or a.camera in cameras):
+            # A partner's camera of the same model has a clock of its own.
+            elif a.type == "IMAGE" and self.immich.is_mine(a) and wanted(a):
                 # Read like the search does, so that the offset found is the one the search needs.
-                t = photo_instant(a, cam_tz, use_photo_tz)
-                if t is not None:
-                    cams.setdefault(a.camera, []).append(clocks.Shot(a.id, a.file_name, a.camera, t.timestamp(), local))
+                times = {a.camera: a}
+                if a.id in corrected:
+                    before = _as_it_was(a, corrected[a.id], a.id in zoneless)
+                    times = {a.camera: before, **({a.camera + recheck: a} if recheck else {})}
+                for name, x in times.items():
+                    if (t := photo_instant(x, cam_tz, use_photo_tz)) is not None:
+                        cams.setdefault(name, []).append(clocks.Shot(
+                            a.id, a.file_name, a.camera, t.timestamp(),
+                            x.local_datetime.isoformat() if x.local_datetime else None))
 
         smart = {"available": True, "error": ""}
 
@@ -569,16 +595,23 @@ class GeoTagger:
                 smart.update(available=False, error=str(exc))
                 return []
 
-        results = []
-        names = sorted(cams, key=lambda name: -len(cams[name]))
-        for i, name in enumerate(names):
-            # Never the camera itself: its own photos share its wrong clock.
-            found = clocks.estimate(cams[name], [r for r in refs if r.camera != name], similar)
-            results.append({"camera": name, "photos": len(cams[name]), **found})
-            progress(len(windows) + i + 1, len(windows) + len(names))
-        return {"cameras": results, "references": len(refs), "smart_search": smart["available"],
-                "smart_search_error": smart["error"],
-                "devices": sorted(devices.values(), key=lambda d: (d["phone"], -d["photos"]))}
+        def utc_offset(ts: float) -> float:
+            return datetime.fromtimestamp(ts, cam_tz).utcoffset().total_seconds()  # type: ignore[union-attr]
+
+        todo = [(name, group) for name in sorted(cams, key=lambda n: -len(cams[n]))
+                for group in clocks.periods(cams[name], utc_offset)]
+        rows = []
+        for i, (name, group) in enumerate(todo):
+            start, end = group[0].ts, group[-1].ts
+            near = [r for r in refs if start - clocks.SPAN_S - clocks.MATCH_S <= r.ts <= end + clocks.SPAN_S
+                    + clocks.MATCH_S]
+            found = clocks.estimate(group, near, similar if near else None)
+            rows.append({"camera": name, "photos": len(group), "start": start, "end": end,
+                         "utc_offset": utc_offset(start), **found})
+            progress(len(windows) + i + 1, len(windows) + len(todo))
+        return clocks.CameraClocks(rows), {
+            "references": len(refs), "smart_search": smart["available"], "smart_search_error": smart["error"],
+            "devices": sorted(devices.values(), key=lambda d: (d["phone"], -d["photos"]))}
 
     def _placed_by_hand(self, with_location: list[tuple[float, Asset]]) -> set[str]:
         """Photos whose location was written with this tool, or that share their exact point with photos
@@ -611,16 +644,16 @@ class GeoTagger:
                 "detail": name, "ref_id": tid, "time_diff_s": round(pos.time_diff_s), "method": pos.method}
 
     @classmethod
-    def _nearby(cls, a: Asset, t: datetime, raw: datetime, located: _Located, by_camera: dict[str, _Located],
+    def _nearby(cls, a: Asset, t: datetime, located: _Located, by_camera: dict[str, _Located],
                 window: timedelta) -> dict[str, Any] | None:
         """Position from photos with a location taken shortly before/after.
 
-        Photos of the same camera come first: they share its clock, so they are compared by the camera's
-        own time (the clock offset does not matter). Other cameras (e.g. a phone) only count if the same
-        camera has nothing close enough, and give a lower confidence.
+        Photos of the same camera come first: they share its clock, so a wrong offset does not matter. Other
+        cameras (e.g. a phone) only count if the same camera has nothing close enough, and give a lower
+        confidence.
         """
         same = by_camera.get(a.camera) if a.camera else None
-        match = cls._neighbours(raw, same, window) if same else None
+        match = cls._neighbours(t, same, window) if same else None
         if match:
             match["same_camera"] = True
             return match
@@ -692,26 +725,75 @@ class GeoTagger:
     @staticmethod
     def _camera_stats(unlocated: list[tuple[Asset, datetime, datetime]],
                       candidates: list[tuple[Asset, datetime, datetime]],
-                      results: dict[str, dict[str, Any]], opts: GeoOptions) -> list[dict[str, Any]]:
+                      results: dict[str, dict[str, Any]], offsets: dict[str, int]) -> list[dict[str, Any]]:
         """The cameras of the photos without a location near the searched time, with a sample of their photos
         (for working out a clock offset, also when the offset is so wrong that none is in the time span)."""
         stats: dict[str, dict[str, Any]] = {}
         for a, t, raw in sorted(unlocated, key=lambda x: x[2]):
             s = stats.setdefault(a.camera, {"camera": a.camera, "without_location": 0, "in_scope": 0, "suggested": 0,
-                                            "offset_s": opts.offset_for(a.camera), "photos": []})
+                                            "offset_s": 0, "photos": []})
             s["without_location"] += 1
             if len(s["photos"]) < 100:
                 s["photos"].append({"id": a.id, "file_name": a.file_name, "type": a.type,
                                     "local": a.local_datetime.isoformat() if a.local_datetime else None,
                                     "instant": raw.isoformat()})
+        used: dict[str, Counter[int]] = {}
+        for a, _, _ in candidates or unlocated:
+            used.setdefault(a.camera, Counter())[offsets[a.id]] += 1
         for a, _, _ in candidates:
             stats[a.camera]["in_scope"] += 1
             if results.get(a.id, {}).get("status") == "ok":
                 stats[a.camera]["suggested"] += 1
+        for camera, counts in used.items():  # the offset most of its photos got
+            stats[camera]["offset_s"] = counts.most_common(1)[0][0]
         return sorted(stats.values(), key=lambda s: (-s["without_location"], s["camera"]))
 
+    def forget_utc(self, assets: Iterable[Asset]) -> None:
+        """Photos that had no time zone before this tool changed (and restored) their date still have none."""
+        zoneless = self.store.zoneless_ids()
+        for a in assets:
+            if a.id in zoneless and lacks_zone(a.time_zone):
+                a.time_zone = None
+
+    def _read(self, scopes: list[tuple[datetime, datetime]], slack: timedelta, album_id: str | None,
+              progress: Progress) -> tuple[dict[str, Asset], list[tuple[datetime, datetime]]]:
+        """The photos in these time spans (widened by `slack`), and the spans read. Raises TooManyPhotos."""
+        fetch = _merge([(a - slack, b + slack) for a, b in scopes])
+        assets: dict[str, Asset] = {}
+        for i, (a, b) in enumerate(fetch):
+            for asset in self.immich.assets_taken_between(a, b, album_id):
+                assets[asset.id] = asset
+            if len(assets) > MAX_ASSETS:
+                raise TooManyPhotos(f"More than {MAX_ASSETS} photos in this time span. Select fewer tracks "
+                                    "or a shorter range.")
+            progress(i + 1, len(fetch))
+        return assets, fetch
+
     @staticmethod
-    def _located_stats(cameras: list[dict[str, Any]], results: dict[str, dict[str, Any]], opts: GeoOptions) -> None:
+    def _clock_stats(cameras: list[dict[str, Any]], unlocated: list[tuple[Asset, datetime, datetime]],
+                     candidates: list[tuple[Asset, datetime, datetime]], opts: GeoOptions,
+                     checked: clocks.CameraClocks, corrected: set[str]) -> None:
+        """Per camera, where its clock offset comes from: "set" by the user, "detected", a "phone" (none
+        needed), "unknown" (checked without a result) or "not checked"; and the checks its photos used."""
+        phones = {a.camera for a, _, _ in unlocated if clocks.is_phone(a.camera_make, a.camera_model)}
+        uses: dict[str, dict[int, dict[str, Any]]] = {}
+        for a, _, raw in candidates or unlocated:
+            if a.id not in corrected and (row := checked.at(a.camera, raw.timestamp())) is not None:
+                uses.setdefault(a.camera, {})[id(row)] = row
+        for c in cameras:
+            rows = sorted(uses.get(c["camera"], {}).values(), key=lambda r: r["start"])
+            c["checks"] = [{
+                "start": datetime.fromtimestamp(r["start"], timezone.utc).isoformat(timespec="seconds"),
+                "end": datetime.fromtimestamp(r["end"], timezone.utc).isoformat(timespec="seconds"),
+                "offset_s": r["offset"], "confidence": r["confidence"] if r["offset"] is not None else "none",
+                "moments": r["moments"], "pairs_agreeing": r["pairs_agreeing"],
+                "inherited": r.get("inherited", False)} for r in rows]
+            c["clock"] = "set" if c["camera"] in opts.camera_offsets else "phone" if c["camera"] in phones \
+                else "detected" if any(r["offset"] is not None for r in rows) \
+                else "unknown" if rows else "not checked"
+
+    @staticmethod
+    def _located_stats(cameras: list[dict[str, Any]], results: dict[str, dict[str, Any]]) -> None:
         """Per camera, the listed photos that already have a location: how many move to a track, and why the
         others keep theirs."""
         by_name = {c["camera"]: c for c in cameras}
@@ -721,7 +803,7 @@ class GeoTagger:
             c = by_name.get(item["camera"])
             if c is None:
                 c = by_name[item["camera"]] = {"camera": item["camera"], "without_location": 0, "in_scope": 0,
-                                               "suggested": 0, "offset_s": opts.offset_for(item["camera"]),
+                                               "suggested": 0, "offset_s": item.get("offset_s", 0),
                                                "photos": []}
                 cameras.append(c)
             c["with_location"] = c.get("with_location", 0) + 1
@@ -740,6 +822,7 @@ class GeoTagger:
         one of the same moment: the difference of their times is the camera's clock offset."""
         tz = ZoneInfo(camera_tz)
         a = self.immich.asset(asset_id)
+        self.forget_utc([a])
         t = photo_instant(a, tz, use_photo_tz)
         if t is None:
             raise ValueError("This photo has no date.")
@@ -810,13 +893,19 @@ class GeoTagger:
                 and (stored[aid]["lat"], stored[aid]["lon"]) != (0, 0)]
         old = self.history.snapshots(todo)
         done: dict[str, list[str]] = {}
+        refusals = Refusals()
         times: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         local_times: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
         location_changes: dict[str, list[tuple[str, str, dict[str, Any], dict[str, Any]]]] = {}
         try:
             for i, aid in enumerate(todo):
                 s = stored[aid]
-                self.immich.set_location([aid], s["lat"], s["lon"])
+                progress(i, len(todo))
+                try:
+                    self.immich.set_location([aid], s["lat"], s["lon"])
+                except ImmichError as exc:
+                    refusals.add(aid, exc)
+                    continue
                 name, before = old.get(aid, ("", {}))
                 name = name or s.get("file_name", "")
                 location_changes.setdefault(s["source"], []).append(
@@ -836,7 +925,6 @@ class GeoTagger:
                         stamp, tz = local_stamp(s["instant"], place), place
                     self.immich.set_date([aid], stamp, tz)
                     times.append((aid, name, before, {"date": stamp, "time_zone": tz}))
-                progress(i + 1, len(todo))
         finally:
             # Also after an error part-way: log, tag and clear what was written, so nothing is written twice.
             for source, changes in location_changes.items():
@@ -852,8 +940,9 @@ class GeoTagger:
                 tag_assets(self.immich, self._tag_value(SOURCES.get(source, ("", f"Location/{source}"))[1]), ids)
             self.store.delete_suggestions(TABLE, [aid for ids in done.values() for aid in ids])
         written = sum(len(ids) for ids in done.values())
-        return {"written": written, "skipped": len(asset_ids) - written, "times_fixed": len(times),
-                "local_times": len(local_times)}
+        progress(len(todo), len(todo))
+        return {"written": written, "skipped": len(asset_ids) - len(todo), "times_fixed": len(times),
+                "local_times": len(local_times), **refusals.result(written)}
 
     def _tag_value(self, name: str) -> str | None:
         return f"{self.settings.tag_root}/{name}" if self.settings.tag_root else None

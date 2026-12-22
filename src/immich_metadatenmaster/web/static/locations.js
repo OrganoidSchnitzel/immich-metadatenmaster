@@ -77,7 +77,7 @@ function placeTimeHtml(it) {
     return "";
   }
   if (t === fmtLocal(it.corrected || it.local)) return "";
-  return `<div class="muted" title="Written with “Also set the local time of the place”">Local time there: ${esc(t)} (${esc(it.place_tz)})</div>`;
+  return `<div class="muted" title="The camera shows its home time. Check &amp; fix can set the local time of the place.">Local time there: ${esc(t)} (${esc(it.place_tz)})</div>`;
 }
 
 function fmtDiff(seconds) {
@@ -840,23 +840,49 @@ cameraFilter.addEventListener("change", render);
 
 // --- camera clocks -------------------------------------------------------------------------
 
-/** Clock offsets entered by the user (camera -> seconds); the others are found automatically. */
-function savedOffsets() { return loadPrefs().clockOverrides || {}; }
+/** What is searched: a clock offset entered for one trip must not be used for another one. */
+function searchScope() {
+  const f = form.elements;
+  const ticked = f.use_tracks.checked ? tracks.filter(t => isTicked(t.id)).map(t => t.id).sort() : [];
+  return JSON.stringify([ticked, f.start.value, f.end.value, f.album_id.value]);
+}
+
+/** Clock offsets entered by the user for this search (camera -> seconds); the others are found automatically. */
+function savedOffsets() {
+  const o = loadPrefs().clockOverrides || {};
+  return o.scope === searchScope() ? o.offsets : {};
+}
 
 function saveOffset(camera, seconds) {
-  const all = savedOffsets();
+  const all = { ...savedOffsets() };
   if (seconds === null) delete all[camera]; else all[camera] = seconds;
-  savePrefs({ clockOverrides: all });
+  savePrefs({ clockOverrides: { scope: searchScope(), offsets: all } });
+}
+
+/** Whether any of the camera's photos in this search got a clock offset. */
+function wrongClock(c) { return Boolean(c.offset_s) || (c.clock === "detected" && (c.checks || []).some(k => k.offset_s)); }
+
+/** "1 h 00 min behind", or "Jan 20: right, Jul 1 – Jul 3: 1 h 00 min behind" if it changed in between. */
+function clockSummary(c) {
+  const known = c.clock === "detected" ? (c.checks || []).filter(k => k.offset_s !== null) : [];
+  if (new Set(known.map(k => Math.round(k.offset_s / 60))).size < 2) return clockWords(c.offset_s);
+  return known.map(k => `${checkDays(k)}: ${clockWords(k.offset_s)}`).join(", ");
+}
+
+function checkDays(k) {
+  const day = iso => new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+  const a = day(k.start), b = day(k.end);
+  return a === b ? a : `${a} – ${b}`;
 }
 
 /** Cameras whose photo times are corrected when writing (camera -> on/off, else the default). */
 const fixTimes = new Map();
 
 function fixesTimes(c) {
-  if (!c.camera || !c.offset_s) return false;
+  if (!c.camera || !wrongClock(c)) return false;
   if (fixTimes.has(c.camera)) return fixTimes.get(c.camera);
   // Corrected automatically when the tool is sure, or the user set the offset.
-  return c.clock === "set" || (c.clock === "detected" && c.check && c.check.confidence === "high");
+  return c.clock === "set" || (c.checks || []).filter(k => k.offset_s).every(k => k.confidence === "high");
 }
 
 /** "2 h 03 min behind" for an offset of +2:03:00. */
@@ -867,16 +893,20 @@ function clockWords(seconds) {
 }
 
 function clockStatus(c) {
-  const k = c.check;
+  const checks = c.checks || [];
   if (c.clock === "set") return `<strong>${esc(clockWords(c.offset_s))}</strong> <span class="muted">· set by you</span>
     <button type="button" class="link" data-auto>use automatic</button>`;
   if (c.clock === "detected") {
-    return `<strong>${esc(clockWords(c.offset_s))}</strong> <span class="conf-${esc(k.confidence)}">· found, ${esc(k.confidence)} confidence</span>
-      <div class="muted small">${k.moments} moment${k.moments === 1 ? "" : "s"} shared with phone photos` +
-      `${k.pairs_agreeing ? ` · ${k.pairs_agreeing} similar-looking photo pairs agree` : ""}</div>`;
+    // One line for each stretch of time: the clock may have been set in between (or not follow summer time).
+    return checks.map(k => `<div>${checks.length > 1 ? `${esc(checkDays(k))}: ` : ""}` + (k.offset_s === null
+      ? `<span class="muted">can't tell, assumed right</span>`
+      : `<strong>${esc(clockWords(k.offset_s))}</strong> <span class="conf-${esc(k.confidence)}">· found, ${esc(k.confidence)} confidence</span>
+        <span class="muted small">${k.inherited ? "from its photos of the days before or after"
+          : `${k.moments} moment${k.moments === 1 ? "" : "s"} shared with phone photos` +
+            (k.pairs_agreeing ? ` · ${k.pairs_agreeing} similar-looking photo pairs agree` : "")}</span>`) + "</div>").join("");
   }
   if (c.clock === "unknown") {
-    return `<span class="muted">Can't tell: ${k && k.moments ? "too few moments shared with phone photos" : "no phone photos of the same moments"}.
+    return `<span class="muted">Can't tell: ${checks.some(k => k.moments) ? "too few moments shared with phone photos" : "no phone photos of the same moments"}.
       Assumed right; enter an offset or work it out from a photo pair.</span>`;
   }
   if (c.clock === "phone") return `<span class="muted">Phone: sets its clock itself.</span>`;
@@ -884,9 +914,10 @@ function clockStatus(c) {
 }
 
 function offsetsSummary() {
-  const off = ((run && run.cameras) || []).filter(c => c.camera && c.offset_s);
-  if (!off.length) return "";
-  return ` Camera clocks: ${esc(off.map(c => `${c.camera} ${clockWords(c.offset_s)}`).join(", "))} (see below).`;
+  const off = ((run && run.cameras) || []).filter(c => c.camera && wrongClock(c));
+  const note = run && run.clock_note ? ` ${esc(run.clock_note)}` : "";
+  if (!off.length) return note;
+  return `${note} Camera clocks: ${esc(off.map(c => `${c.camera} ${clockSummary(c)}`).join("; "))} (see below).`;
 }
 
 function renderCameras() {
@@ -895,7 +926,7 @@ function renderCameras() {
   box.hidden = !cams.length;
   if (!cams.length) return;
   const hints = Object.fromEntries((run.hints || []).map(h => [h.camera, h]));
-  const off = cams.filter(c => c.offset_s).length;
+  const off = cams.filter(wrongClock).length;
   const nHints = Object.keys(hints).length;
   document.getElementById("cameras-note").textContent = [
     `· ${cams.length} camera${cams.length === 1 ? "" : "s"}`,
@@ -917,7 +948,7 @@ function renderCameras() {
           <button type="button" class="link" data-shift="${h.hours}">Shift by ${shift} and search again</button></div>` : ""}</td>
       <td>${named ? `<input class="cam-offset" value="${esc(saved[c.camera] !== undefined ? formatOffset(saved[c.camera]) : "")}"
           placeholder="${esc(formatOffset(c.offset_s))}" size="9" aria-label="Clock offset" title="Leave empty for the automatic value">` : ""}</td>
-      <td>${named && c.offset_s ? `<label class="check"><input type="checkbox" data-fix-times ${fixesTimes(c) ? "checked" : ""}> Correct times</label>` : ""}
+      <td>${named && wrongClock(c) ? `<label class="check"><input type="checkbox" data-fix-times ${fixesTimes(c) ? "checked" : ""}> Correct times</label>` : ""}
         ${named && c.photos.length ? `<button type="button" data-sync>Photo pair…</button>` : ""}</td>
     </tr>`;
   }).join("");
@@ -929,7 +960,7 @@ function updateFixNote() {
   const note = document.getElementById("fix-note");
   const cams = ((run && run.cameras) || []).filter(fixesTimes);
   note.hidden = !cams.length;
-  note.innerHTML = cams.length ? `Writing also corrects the times of ${esc(cams.map(c => `${c.camera} (${clockWords(c.offset_s)})`).join(", "))},
+  note.innerHTML = cams.length ? `Writing also corrects the times of ${esc(cams.map(c => `${c.camera} (${clockSummary(c)})`).join(", "))},
     in the local time of the place for photos without a time zone. Change this under <em>Camera clocks</em>.` : "";
 }
 
@@ -1169,7 +1200,7 @@ applyBtn.addEventListener("click", async () => {
     const r = await followJob(job, document.getElementById("apply-job"), "Writing locations");
     resultEl.textContent = `Wrote ${r.written} location${r.written === 1 ? "" : "s"}` +
       (r.times_fixed ? `, corrected ${r.times_fixed} time${r.times_fixed === 1 ? "" : "s"}` : "") +
-      (r.local_times ? `, set ${r.local_times} time${r.local_times === 1 ? "" : "s"} to the local time` : "") + ". Immich updates the place names in the background.";
+      (r.local_times ? `, set ${r.local_times} time${r.local_times === 1 ? "" : "s"} to the local time` : "") + ". Immich updates the place names in the background." + refusedText(r);
     resultEl.hidden = false;
     await loadSuggestions();
   } catch (e) {

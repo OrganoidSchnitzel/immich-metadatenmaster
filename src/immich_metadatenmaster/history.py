@@ -63,6 +63,28 @@ def restore_stamp(old: dict[str, Any]) -> str | None:
     return when.astimezone(zone).isoformat(timespec="milliseconds")
 
 
+class Refusals:
+    """Photos Immich refused to change while writing many (deleted since, or somebody else's): they are
+    skipped and counted. Any other error stops the job."""
+
+    def __init__(self) -> None:
+        self.ids: list[str] = []
+        self._last: ImmichError | None = None
+
+    def add(self, asset_id: str, exc: ImmichError) -> None:
+        if not exc.refused:
+            raise exc
+        log.warning("Immich refused to change %s: %s", asset_id, exc)
+        self.ids.append(asset_id)
+        self._last = exc
+
+    def result(self, written: int) -> dict[str, int]:
+        """For the job's result. If nothing at all could be written, that is an error."""
+        if self._last is not None and not written:
+            raise self._last
+        return {"refused": len(self.ids)} if self.ids else {}
+
+
 class History:
     """Logs writes and undoes them.
 
@@ -102,12 +124,13 @@ class History:
     def undoable(batch: dict[str, Any]) -> bool:
         if batch.get("undone_at"):
             return False
-        if batch["kind"] == "date":
-            return all(c["old"].get("taken_at") for c in batch["changes"])
+        if batch["kind"] == "date":  # photos whose previous date is unknown are skipped
+            return any(c["old"].get("taken_at") for c in batch["changes"])
         return True
 
     def undo(self, batch_id: int, progress: Progress = _noop) -> dict[str, Any]:
-        """Put the previous values back. Photos changed in Immich since are left alone."""
+        """Put the previous values back. Photos changed in Immich since are left alone. If Immich fails on
+        some photos, the others are still restored, and the undo can be repeated for the rest."""
         batch = self.store.change_batch(batch_id)
         if batch is None:
             raise ValueError("Unknown change")
@@ -116,12 +139,19 @@ class History:
         changes = batch["changes"]
         counts = {"restored": 0, "skipped": 0, "changed": 0, "failed": 0}
         restored: list[str] = []
+        errors = 0
         # Locations to remove: (0, 0) is written to all of them first, then Immich gets time to clear them.
         to_clear: dict[str, tuple[float, float]] = {}
         for i, c in enumerate(changes):
-            outcome = self._restore(batch["kind"], c["asset_id"], c["old"], c["new"])
+            try:
+                outcome = self._restore(batch["kind"], c["asset_id"], c["old"], c["new"])
+                if outcome == "clear":
+                    self.immich.set_location([c["asset_id"]], 0.0, 0.0)
+            except ImmichError as exc:
+                log.warning("Cannot restore %s: %s", c["asset_id"], exc)
+                outcome = "failed"
+                errors += 1
             if outcome == "clear":
-                self.immich.set_location([c["asset_id"]], 0.0, 0.0)
                 to_clear[c["asset_id"]] = (c["new"]["latitude"], c["new"]["longitude"])
             else:
                 counts[outcome] += 1
@@ -140,14 +170,17 @@ class History:
                 self.immich.untag_assets(batch["tag"], restored)
             except Exception as exc:  # the old values are back; only the clean-up failed
                 log.warning("Removing tag %s failed: %s", batch["tag"], exc)
-        self.store.mark_undone(batch_id)
+        if not errors:
+            self.store.mark_undone(batch_id)
         return counts
 
     def _restore(self, kind: str, aid: str, old: dict[str, Any], new: dict[str, Any]) -> str:
         try:
             current = self.immich.asset(aid)
-        except ImmichError as exc:  # e.g. deleted in Immich since
-            log.warning("Cannot read %s for undo: %s", aid, exc)
+        except ImmichError as exc:
+            if not exc.refused:
+                raise
+            log.warning("Cannot read %s for undo: %s", aid, exc)  # e.g. deleted in Immich since
             return "changed"
         if kind == "date":
             stamp = restore_stamp(old)

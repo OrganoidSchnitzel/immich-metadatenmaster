@@ -38,6 +38,24 @@ class JobCancelled extends Error {
 
 const cancelling = new Set();
 
+/** Ask for a job's state; a short network problem does not matter, the job goes on on the server. */
+async function pollJob(id) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await api("GET", `/api/jobs/${id}`);
+    } catch (e) {
+      if (!(e instanceof TypeError) || attempt >= 30) throw e;  // TypeError: fetch got no answer
+      await sleep(2000);
+    }
+  }
+}
+
+/** " · 3 refused by Immich …" for the result of a job that writes to several photos. */
+function refusedText(result) {
+  const n = result && result.refused;
+  return n ? ` ${n} photo${n === 1 ? " was" : "s were"} refused by Immich (deleted, or not yours) and left as ${n === 1 ? "it is" : "they are"}.` : "";
+}
+
 /** Poll a background job, rendering its progress (with a Cancel button) into `el`. Resolves with its result. */
 async function followJob(job, el, label) {
   label = label || job.label;
@@ -63,7 +81,7 @@ async function followJob(job, el, label) {
       throw new Error(job.error);
     }
     await sleep(800);
-    job = await api("GET", `/api/jobs/${job.id}`);
+    job = await pollJob(job.id);
   }
 }
 

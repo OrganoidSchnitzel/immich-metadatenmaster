@@ -21,7 +21,7 @@
     Create an API key in Immich under <em>Account Settings → API Keys</em> with these permissions:
     <code>album.read</code>, <code>albumAsset.delete</code>, <code>asset.read</code>, <code>asset.view</code>,
     <code>asset.download</code>, <code>asset.update</code>, <code>face.read</code>, <code>person.read</code>,
-    <code>person.update</code>, <code>tag.create</code>, <code>tag.asset</code>, optionally
+    <code>person.update</code>, <code>tag.create</code>, <code>tag.asset</code>, <code>user.read</code>, optionally
     <code>asset.statistics</code> (or simply give it all permissions).
   </div>
   {% endif %}
@@ -33,16 +33,16 @@
         <input name="immich_url" placeholder="http://192.168.1.10:2283 or http://immich-server:2283" required>
         <small>As seen from this tool. In the same Docker Compose project as Immich: <code>http://immich-server:2283</code>.</small>
       </label>
-      <label>API key
-        <input name="immich_api_key" type="password" placeholder="paste the key here">
-        <small id="key-hint"></small>
-      </label>
       <label>Who uses this tool
         <select name="multi_user">
           <option value="false">Only me – the tool works with the API key below</option>
           <option value="true">Everyone with an Immich account – each logs in and works on their own photos</option>
         </select>
         <small id="users-hint"></small>
+      </label>
+      <label>API key
+        <input name="immich_api_key" type="password" placeholder="paste the key here">
+        <small id="key-hint"></small>
       </label>
       <label><span>Public Immich URL <span class="muted">(optional)</span></span>
         <input name="immich_public_url" placeholder="https://photos.example.com">

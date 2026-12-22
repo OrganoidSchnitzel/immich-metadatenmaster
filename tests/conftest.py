@@ -91,6 +91,10 @@ class FakeImmich:
         # Simulate Immich failing after this many location updates.
         self.fail_location_after: int | None = None
         self.search_calls: list[dict[str, Any]] = []
+        # Users who share their photos with everybody (their photos show up in searches).
+        self.partners: set[str] = set()
+        # Immich answers 500 when these photos' dates are written.
+        self.fail_dates_for: set[str] = set()
         # Smart search: photos with the same scene look alike; off like Immich without machine learning.
         self.scenes: dict[str, str] = {}
         self.smart_search = True
@@ -167,7 +171,8 @@ class FakeImmich:
     def asset_json(self, a: FakeAsset) -> dict[str, Any]:
         people = {f.person_id for f in a.faces if f.person_id}
         return {
-            "id": a.id, "originalFileName": a.file_name, "type": a.type, "localDateTime": a.local_datetime,
+            "id": a.id, "ownerId": a.owner, "originalFileName": a.file_name, "type": a.type,
+            "localDateTime": a.local_datetime,
             "fileCreatedAt": a.file_created_at, "visibility": a.visibility,
             "originalPath": f"/photos/{a.folder}/{a.file_name}",
             "exifInfo": {"dateTimeOriginal": a.exif_date, "make": a.make, "model": a.model,
@@ -247,7 +252,8 @@ class FakeImmich:
                        if any(f.person_id in body["personIds"] for f in a.faces)]
             else:
                 ids = list(self.assets)
-            ids = [i for i in ids if self.assets[i].owner == uid]
+            if "albumIds" not in body:
+                ids = [i for i in ids if self.assets[i].owner in {uid, *self.partners}]
             if "originalFileName" in body:
                 ids = [i for i in ids if body["originalFileName"].lower() in self.assets[i].file_name.lower()]
             if "takenAfter" in body:
@@ -265,6 +271,10 @@ class FakeImmich:
                 "items": [self.asset_json(self.assets[i]) for i in chunk], "total": len(chunk),
                 "count": len(chunk), "nextPage": str(page + 1) if has_next else None}})
         if path == "/assets" and method == "PUT":
+            if any(i not in self.assets or self.assets[i].owner != uid for i in body["ids"]):
+                return httpx.Response(400, json={"message": "Not found or no asset.update access"})
+            if "dateTimeOriginal" in body and self.fail_dates_for & set(body["ids"]):
+                return httpx.Response(500, json={"message": "Internal server error"})
             if "latitude" in body:
                 if self.fail_location_after is not None and len(self.location_updates) >= self.fail_location_after:
                     return httpx.Response(500, json={"message": "Immich is unhappy"})
@@ -286,7 +296,7 @@ class FakeImmich:
                 a.time_zone = body.get("timeZone") or _fixed_zone(body["dateTimeOriginal"]) or a.time_zone
             return httpx.Response(204)
         if m := re.fullmatch(r"/assets/([^/]+)", path):
-            if m[1] not in self.assets or self.assets[m[1]].owner != uid:
+            if m[1] not in self.assets or self.assets[m[1]].owner not in {uid, *self.partners}:
                 return httpx.Response(400, json={"message": "Not found or no asset.read access"})
             a = self.assets[m[1]]
             if method == "PUT":
