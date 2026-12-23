@@ -15,6 +15,7 @@ from typing import Any, Callable
 from .filename_dates import date_from_name, differs
 from .geotag import looks_like_screenshot
 from .immich import Asset, ImmichClient, ImmichError, iso_utc
+from .parallel import read_all
 from .store import SCAN_NAME_DATE, SCAN_NO_DATE, SCAN_NO_LOCATION, Store
 
 Progress = Callable[[int, int], None]
@@ -145,15 +146,16 @@ class LibraryScan:
         if not self.store.get_value(KV_KEY):
             return
         no_location, written = self._known()
-        updates: dict[str, tuple[int, str]] = {}
-        for aid in asset_ids:
+
+        def read(aid: str) -> Asset | None:
             try:
-                a = self.immich.asset(aid)
+                return self.immich.asset(aid)
             except ImmichError:
-                continue  # the next scan tells
-            updates[aid] = (flags_of(a, location_needed=aid not in no_location, date_written=aid in written),
-                            month_of(a))
-        self.store.update_scan(updates)
+                return None  # the next scan tells
+
+        self.store.update_scan({
+            a.id: (flags_of(a, location_needed=a.id not in no_location, date_written=a.id in written), month_of(a))
+            for a in read_all(asset_ids, read) if a is not None})
 
     def list_assets(self, album_id: str) -> list[Asset]:
         """The photos of a list (e.g. no capture date in July 2019), read fresh from Immich and sorted by
@@ -174,14 +176,22 @@ class LibraryScan:
             for page in self.immich.search_pages(size=1000, withPeople=True, takenAfter=iso_utc(start - slack),
                                                  takenBefore=iso_utc(end + slack)):
                 found.update((a.id, a) for a in page if a.id in wanted)
-        gone: list[str] = []
-        for aid in sorted(ids - found.keys()):
+
+        def read(aid: str) -> Asset | None:
             try:
-                found[aid] = self.immich.asset(aid)
+                return self.immich.asset(aid)
             except ImmichError as exc:
                 if not _missing(exc):
                     raise
+                return None
+
+        rest = sorted(ids - found.keys())
+        gone: list[str] = []
+        for aid, a in zip(rest, read_all(rest, read)):
+            if a is None:
                 gone.append(aid)
+            else:
+                found[aid] = a
         no_location, written = self._known()
         updates: dict[str, tuple[int, str]] = {}
         out: list[Asset] = []

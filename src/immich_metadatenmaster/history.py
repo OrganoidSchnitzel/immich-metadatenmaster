@@ -10,6 +10,7 @@ from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .immich import Asset, ImmichClient, ImmichError
+from .parallel import read_all, write_all
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -71,8 +72,8 @@ class Refusals:
         self.ids: list[str] = []
         self._last: ImmichError | None = None
 
-    def add(self, asset_id: str, exc: ImmichError) -> None:
-        if not exc.refused:
+    def add(self, asset_id: str, exc: Exception) -> None:
+        if not isinstance(exc, ImmichError) or not exc.refused:
             raise exc
         log.warning("Immich refused to change %s: %s", asset_id, exc)
         self.ids.append(asset_id)
@@ -104,15 +105,16 @@ class History:
 
     def snapshots(self, asset_ids: list[str]) -> dict[str, tuple[str, dict[str, Any]]]:
         """File name and current state of each asset (empty state if it cannot be read)."""
-        out: dict[str, tuple[str, dict[str, Any]]] = {}
-        for aid in asset_ids:
-            try:
-                a = self.immich.asset(aid)
-                out[aid] = (a.file_name, snapshot(a))
-            except Exception as exc:
-                log.warning("Cannot read %s before changing it: %s", aid, exc)
-                out[aid] = ("", {})
-        return out
+        return dict(zip(asset_ids, read_all(asset_ids, self.before)))
+
+    def before(self, asset_id: str) -> tuple[str, dict[str, Any]]:
+        """File name and current state of an asset about to be changed (empty state if it cannot be read)."""
+        try:
+            a = self.immich.asset(asset_id)
+            return a.file_name, snapshot(a)
+        except Exception as exc:
+            log.warning("Cannot read %s before changing it: %s", asset_id, exc)
+            return "", {}
 
     def log(self, kind: str, source: str, label: str, tag: str | None,
             changes: list[tuple[str, str, dict[str, Any], dict[str, Any]]]) -> int | None:
@@ -138,26 +140,28 @@ class History:
             raise ValueError("This change was already undone.")
         changes = batch["changes"]
         counts = {"restored": 0, "skipped": 0, "changed": 0, "failed": 0}
-        restored: list[str] = []
-        errors = 0
-        # Locations to remove: (0, 0) is written to all of them first, then Immich gets time to clear them.
-        to_clear: dict[str, tuple[float, float]] = {}
-        for i, c in enumerate(changes):
+        outcomes: dict[str, str] = {}
+
+        def restore(c: dict[str, Any]) -> None:
+            aid = c["asset_id"]
             try:
-                outcome = self._restore(batch["kind"], c["asset_id"], c["old"], c["new"])
+                outcome = self._restore(batch["kind"], aid, c["old"], c["new"])
                 if outcome == "clear":
-                    self.immich.set_location([c["asset_id"]], 0.0, 0.0)
+                    self.immich.set_location([aid], 0.0, 0.0)
+                outcomes[aid] = outcome
             except ImmichError as exc:
-                log.warning("Cannot restore %s: %s", c["asset_id"], exc)
-                outcome = "failed"
-                errors += 1
-            if outcome == "clear":
-                to_clear[c["asset_id"]] = (c["new"]["latitude"], c["new"]["longitude"])
-            else:
+                log.warning("Cannot restore %s: %s", aid, exc)
+                outcomes[aid] = "failed"
+
+        write_all(changes, restore, progress)
+        errors = "failed" in outcomes.values()
+        restored = [aid for aid, outcome in outcomes.items() if outcome == "restored"]
+        # Locations to remove: (0, 0) was written to all of them first, now Immich gets time to clear them.
+        to_clear = {c["asset_id"]: (c["new"]["latitude"], c["new"]["longitude"]) for c in changes
+                    if outcomes[c["asset_id"]] == "clear"}
+        for outcome in outcomes.values():
+            if outcome != "clear":
                 counts[outcome] += 1
-                if outcome == "restored":
-                    restored.append(c["asset_id"])
-            progress(i + 1, len(changes))
         if to_clear:
             cleared = self._await_cleared(to_clear)
             restored += cleared
@@ -203,17 +207,21 @@ class History:
     def _await_cleared(self, pending: dict[str, tuple[float, float]]) -> list[str]:
         """Wait until Immich has dropped (0, 0) from the photos. Photos where it stays get the written
         location back. Returns the cleared ones."""
+        def is_cleared(aid: str) -> bool:
+            try:
+                return not self.immich.asset(aid).has_location
+            except ImmichError as exc:
+                log.warning("Cannot read %s: %s", aid, exc)
+                return False
+
         pending = dict(pending)
         cleared: list[str] = []
         deadline = time.monotonic() + self.clear_timeout_s + 0.1 * len(pending)
         while True:
-            for aid in list(pending):
-                try:
-                    if not self.immich.asset(aid).has_location:
-                        cleared.append(aid)
-                        del pending[aid]
-                except ImmichError as exc:
-                    log.warning("Cannot read %s: %s", aid, exc)
+            for aid, gone in zip(list(pending), read_all(list(pending), is_cleared)):
+                if gone:
+                    cleared.append(aid)
+                    del pending[aid]
             if not pending or time.monotonic() >= deadline:
                 break
             time.sleep(self.clear_poll_s)

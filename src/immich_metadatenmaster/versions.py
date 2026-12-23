@@ -16,7 +16,8 @@ from zoneinfo import ZoneInfo
 from .config import Settings
 from .geotag import sibling_key
 from .history import History, Refusals, iana_name, zone_of
-from .immich import Asset, ImmichClient, ImmichError
+from .immich import Asset, ImmichClient
+from .parallel import write_all
 from .service import tag_assets
 from .store import Store
 
@@ -144,36 +145,34 @@ class VersionDates:
     def apply(self, asset_ids: list[str], *, progress: Progress = _noop) -> dict[str, Any]:
         """Write the originals' dates (and locations) to the versions."""
         stored = self.store.suggestions(TABLE, asset_ids)
+        asset_ids = list(dict.fromkeys(asset_ids))
         todo = [aid for aid in asset_ids if aid in stored]
-        old = self.history.snapshots(todo)
-        dates: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
-        places: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+        dated: dict[str, tuple[str, str, dict[str, Any], dict[str, Any]]] = {}
+        placed: dict[str, tuple[str, str, dict[str, Any], dict[str, Any]]] = {}
         refusals = Refusals()
+
+        def write(aid: str) -> None:
+            s = stored[aid]
+            name, before = self.history.before(aid)
+            name = name or s["file_name"]
+            self.immich.set_date([aid], s["stamp"], s["time_zone"])
+            dated[aid] = aid, name, before, {"date": s["stamp"], "time_zone": s["time_zone"],
+                                             "from": s["original_name"]}
+            if s.get("latitude") is not None:
+                self.immich.set_location([aid], s["latitude"], s["longitude"])
+                placed[aid] = aid, name, before, {"latitude": s["latitude"], "longitude": s["longitude"],
+                                                  "source": "sibling", "detail": s["original_name"]}
+
         try:
-            for i, aid in enumerate(todo):
-                s = stored[aid]
-                name, before = old.get(aid, ("", {}))
-                name = name or s["file_name"]
-                progress(i, len(todo))
-                try:
-                    self.immich.set_date([aid], s["stamp"], s["time_zone"])
-                except ImmichError as exc:
-                    refusals.add(aid, exc)
-                    continue
-                dates.append((aid, name, before, {"date": s["stamp"], "time_zone": s["time_zone"],
-                                                  "from": s["original_name"]}))
-                if s.get("latitude") is not None:
-                    self.immich.set_location([aid], s["latitude"], s["longitude"])
-                    places.append((aid, name, before, {"latitude": s["latitude"], "longitude": s["longitude"],
-                                                       "source": "sibling", "detail": s["original_name"]}))
+            write_all(todo, write, progress, failed=refusals.add)
         finally:
+            dates, places = ([written[aid] for aid in todo if aid in written] for written in (dated, placed))
             date_tag, place_tag = self._tag_value("Date/From original"), self._tag_value("Location/Same-name file")
             self.history.log("date", "original", "Dates copied from originals", date_tag, dates)
             self.history.log("location", "sibling", "Location: Same-name file", place_tag, places)
             tag_assets(self.immich, date_tag, [c[0] for c in dates])
             tag_assets(self.immich, place_tag, [c[0] for c in places])
             self.store.delete_suggestions(TABLE, [c[0] for c in dates])
-        progress(len(todo), len(todo))
         return {"written": len(dates), "locations": len(places), "skipped": len(asset_ids) - len(todo),
                 **refusals.result(len(dates))}
 

@@ -26,6 +26,7 @@ from .filename_dates import date_from_name, differs
 from .history import History, Refusals
 from .immich import Asset, Face, ImmichClient, ImmichError
 from .inference import AgeObservation, DateEstimate, EstimationError, estimate_date
+from .parallel import write_all
 from .store import DatedRecord, Store
 
 log = logging.getLogger(__name__)
@@ -153,54 +154,57 @@ class AgeGuesser:
         """
         day = spec.anchor(self.settings.date_anchor)
         tz = self.settings.timezone
+        asset_ids = list(dict.fromkeys(asset_ids))
         total = len(asset_ids)
-        old = self.history.snapshots(asset_ids)
-        written: list[tuple[str, str]] = []
+        old: dict[str, tuple[str, dict[str, Any]]] = {}
+        written: dict[str, str] = {}
         refusals = Refusals()
-
-        def write_one(aid: str, stamp: str) -> None:
-            try:
-                self.immich.set_date([aid], stamp, tz)
-                written.append((aid, stamp))
-            except ImmichError as exc:
-                refusals.add(aid, exc)
-
         try:
             if keep_order:
-                for i, (aid, stamp) in enumerate(zip(asset_ids, timestamps(day, total, tz))):
-                    write_one(aid, stamp)
-                    progress(i + 1, total)
+                stamps = dict(zip(asset_ids, timestamps(day, total, tz)))
+                write_all(asset_ids, self._date_writer(stamps, tz, old, written), progress, failed=refusals.add)
             else:
                 stamp = timestamps(day, 1, tz)[0]
+                old.update(self.history.snapshots(asset_ids))
                 for i in range(0, total, _BULK):
                     chunk = asset_ids[i:i + _BULK]
                     try:
                         self.immich.set_date(chunk, stamp, tz)
-                        written += [(aid, stamp) for aid in chunk]
+                        written.update({aid: stamp for aid in chunk})
                     except ImmichError as exc:
                         if not exc.refused:
                             raise
-                        for aid in chunk:  # Immich refuses them all if it refuses one: find out which
-                            write_one(aid, stamp)
+                        # Immich refuses them all if it refuses one: find out which.
+                        write_all(chunk, self._date_writer(dict.fromkeys(chunk, stamp), tz, old, written),
+                                  lambda done, _, start=i: progress(start + done, total), failed=refusals.add)
                     progress(min(i + _BULK, total), total)
         finally:
             # Also when stopped part-way (cancelled or an error): record exactly what was written.
-            done = [aid for aid, _ in written]
-            self._log_dates("manual", f"Known date {spec.label}", "Date/Manual", old, written, tz)
-            for aid in done:
-                self.store.save_dated(DatedRecord(aid, "manual", spec.label, spec.precision, spec.start, spec.end,
-                                                  day))
+            done = [aid for aid in asset_ids if aid in written]
+            self._log_dates("manual", f"Known date {spec.label}", "Date/Manual", old, done, written, tz)
+            self.store.save_dated(*(DatedRecord(aid, "manual", spec.label, spec.precision, spec.start, spec.end, day)
+                                    for aid in done))
             self.store.delete_estimates(done)
             self.store.delete_suggestions("name_date", done)
             self._tag("Date/Manual", done)
         return {"written": len(written), "date": day.isoformat(), "label": spec.label,
                 **refusals.result(len(written)), **self._remove_from_album(remove_from_album, done)}
 
+    def _date_writer(self, stamps: dict[str, str], tz: str, old: dict[str, tuple[str, dict[str, Any]]],
+                     written: dict[str, str]) -> Callable[[str], None]:
+        """Writes a photo's date, noting its state before and what was written (for write_all)."""
+        def write(aid: str) -> None:
+            old[aid] = self.history.before(aid)
+            self.immich.set_date([aid], stamps[aid], tz)
+            written[aid] = stamps[aid]
+        return write
+
     def _log_dates(self, source: str, label: str, tag: str, old: dict[str, tuple[str, dict[str, Any]]],
-                   written: list[tuple[str, str]], tz: str, descriptions: dict[str, str] | None = None) -> None:
+                   done: list[str], written: dict[str, str], tz: str,
+                   descriptions: dict[str, str] | None = None) -> None:
         changes = []
-        for aid, stamp in written:
-            new: dict[str, Any] = {"date": stamp, "time_zone": tz}
+        for aid in done:
+            new: dict[str, Any] = {"date": written[aid], "time_zone": tz}
             if descriptions and aid in descriptions:
                 new["description"] = descriptions[aid]
             name, before = old.get(aid, ("", {}))
@@ -263,34 +267,32 @@ class AgeGuesser:
                         progress: Progress = _noop) -> dict[str, Any]:
         """Write stored estimates (median date) to Immich. Assets without an estimate are skipped."""
         stored = self.store.estimates(asset_ids)
+        asset_ids = list(dict.fromkeys(asset_ids))
         todo = [aid for aid in asset_ids if (stored.get(aid) or {}).get("status") == "ok"]
         tz = self.settings.timezone
         estimates = {aid: DateEstimate.from_dict(stored[aid]["estimate"]) for aid in todo}
         stamps = _in_order({aid: est.median for aid, est in estimates.items()}, tz)
-        old = self.history.snapshots(todo)
-        written: list[tuple[str, str]] = []
+        old: dict[str, tuple[str, dict[str, Any]]] = {}
+        written: dict[str, str] = {}
         refusals = Refusals()
         descriptions: dict[str, str] = {}
+        write_date = self._date_writer(stamps, tz, old, written)
+
+        def write(aid: str) -> None:
+            write_date(aid)
+            if self.settings.write_description:
+                descriptions[aid] = self._write_description(aid, estimates[aid])
+
         try:
-            for i, aid in enumerate(todo):
-                est = estimates[aid]
-                progress(i, len(todo))
-                try:
-                    self.immich.set_date([aid], stamps[aid], tz)
-                except ImmichError as exc:
-                    refusals.add(aid, exc)
-                    continue
-                written.append((aid, stamps[aid]))
-                if self.settings.write_description:
-                    descriptions[aid] = self._write_description(aid, est)
-                label = f"≈ {est.label} ({est.range_label})"
-                self.store.save_dated(DatedRecord(aid, "estimate", label, "estimate", est.low, est.high, est.median))
+            write_all(todo, write, progress, failed=refusals.add)
         finally:
-            done = [aid for aid, _ in written]
-            self._log_dates("estimate", "Estimated from faces", "Date/Estimated", old, written, tz, descriptions)
+            done = [aid for aid in todo if aid in written]
+            self._log_dates("estimate", "Estimated from faces", "Date/Estimated", old, done, written, tz, descriptions)
+            self.store.save_dated(*(
+                DatedRecord(aid, "estimate", f"≈ {est.label} ({est.range_label})", "estimate", est.low, est.high,
+                            est.median) for aid in done for est in [estimates[aid]]))
             self.store.delete_estimates(done)
             self._tag("Date/Estimated", done)
-        progress(len(todo), len(todo))
         return {"written": len(done), "skipped": len(asset_ids) - len(todo), **refusals.result(len(done)),
                 **self._remove_from_album(remove_from_album, done)}
 
@@ -329,33 +331,26 @@ class AgeGuesser:
                          progress: Progress = _noop) -> dict[str, Any]:
         """Write the dates found in the file names. Names with only a day keep their order on that day."""
         stored = self.store.suggestions("name_date", asset_ids)
+        asset_ids = list(dict.fromkeys(asset_ids))
         todo = [aid for aid in asset_ids if aid in stored]
         tz = self.settings.timezone
         times = {aid: datetime.fromisoformat(stored[aid]["local"]) for aid in todo}
         stamps = _in_order({aid: t.date() for aid, t in times.items() if not stored[aid]["has_time"]}, tz)
-        old = self.history.snapshots(todo)
-        written: list[tuple[str, str]] = []
+        for aid, t in times.items():
+            stamps.setdefault(aid, t.replace(tzinfo=ZoneInfo(tz)).isoformat(timespec="milliseconds"))
+        old: dict[str, tuple[str, dict[str, Any]]] = {}
+        written: dict[str, str] = {}
         refusals = Refusals()
         try:
-            for i, aid in enumerate(todo):
-                s, local = stored[aid], times[aid]
-                stamp = stamps.get(aid) or local.replace(tzinfo=ZoneInfo(tz)).isoformat(timespec="milliseconds")
-                progress(i, len(todo))
-                try:
-                    self.immich.set_date([aid], stamp, tz)
-                except ImmichError as exc:
-                    refusals.add(aid, exc)
-                    continue
-                written.append((aid, stamp))
-                self.store.save_dated(DatedRecord(aid, "filename", s["label"], "day", local.date(), local.date(),
-                                                  local.date()))
+            write_all(todo, self._date_writer(stamps, tz, old, written), progress, failed=refusals.add)
         finally:
-            done = [aid for aid, _ in written]
-            self._log_dates("filename", "Dates from file names", "Date/File name", old, written, tz)
+            done = [aid for aid in todo if aid in written]
+            self._log_dates("filename", "Dates from file names", "Date/File name", old, done, written, tz)
+            self.store.save_dated(*(DatedRecord(aid, "filename", stored[aid]["label"], "day", day, day, day)
+                                    for aid in done for day in [times[aid].date()]))
             self.store.delete_suggestions("name_date", done)
             self.store.delete_estimates(done)
             self._tag("Date/File name", done)
-        progress(len(todo), len(todo))
         return {"written": len(done), "skipped": len(asset_ids) - len(todo), **refusals.result(len(done)),
                 **self._remove_from_album(remove_from_album, done)}
 

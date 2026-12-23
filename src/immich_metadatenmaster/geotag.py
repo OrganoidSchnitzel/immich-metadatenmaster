@@ -21,6 +21,7 @@ from .config import Settings
 from .gpx import GpxError, ParsedGpx, Track, TrackPoint, distance_m, parse_gpx, simplify, total_distance_m, with_times
 from .history import History, Refusals, iana_name, zone_of
 from .immich import Asset, ImmichClient, ImmichError
+from .parallel import write_all
 from .service import tag_assets
 from .store import Store
 
@@ -887,46 +888,54 @@ class GeoTagger:
         clock-corrected times: for photos without a time zone as the time at the place, in its time zone.
         `local_time` sets that time also for photos whose clock was right."""
         fix = set(fix_cameras or [])
+        asset_ids = list(dict.fromkeys(asset_ids))
         stored = self.store.suggestions(TABLE, asset_ids)
         # (0, 0) is never suggested, and Immich would take it for "no location".
         todo = [aid for aid in asset_ids if (stored.get(aid) or {}).get("status") == "ok"
                 and (stored[aid]["lat"], stored[aid]["lon"]) != (0, 0)]
-        old = self.history.snapshots(todo)
-        done: dict[str, list[str]] = {}
         refusals = Refusals()
-        times: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
-        local_times: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
-        location_changes: dict[str, list[tuple[str, str, dict[str, Any], dict[str, Any]]]] = {}
+        old: dict[str, tuple[str, dict[str, Any]]] = {}
+        located: set[str] = set()
+        dated: dict[str, tuple[str, dict[str, Any]]] = {}  # photo → "clock" or "localtime", what was written
+
+        def write(aid: str) -> None:
+            s = stored[aid]
+            old[aid] = self.history.before(aid)
+            self.immich.set_location([aid], s["lat"], s["lon"])
+            located.add(aid)
+            lacks = lacks_zone(s.get("time_zone")) and s.get("instant")
+            if local_time and lacks and (place := place_zone(s["lat"], s["lon"])):
+                kind, stamp, tz = "localtime", local_stamp(s["instant"], place), place
+            elif (fix_time or s.get("camera") in fix) and s.get("corrected"):
+                kind, stamp, tz = "clock", s["corrected"], s.get("corrected_tz")
+                if lacks and (place := place_zone(s["lat"], s["lon"])):
+                    stamp, tz = local_stamp(s["instant"], place), place
+            else:
+                return
+            self.immich.set_date([aid], stamp, tz)
+            dated[aid] = kind, {"date": stamp, "time_zone": tz}
+
+        Change = tuple[str, str, dict[str, Any], dict[str, Any]]
+        done: dict[str, list[str]] = {}
+        location_changes: dict[str, list[Change]] = {}
+        date_changes: dict[str, list[Change]] = {"clock": [], "localtime": []}
         try:
-            for i, aid in enumerate(todo):
-                s = stored[aid]
-                progress(i, len(todo))
-                try:
-                    self.immich.set_location([aid], s["lat"], s["lon"])
-                except ImmichError as exc:
-                    refusals.add(aid, exc)
+            write_all(todo, write, progress, failed=refusals.add)
+        finally:
+            # Also after an error part-way: log, tag and clear what was written, so nothing is written twice.
+            for aid in todo:
+                if aid not in located:
                     continue
-                name, before = old.get(aid, ("", {}))
+                s, (name, before) = stored[aid], old[aid]
                 name = name or s.get("file_name", "")
                 location_changes.setdefault(s["source"], []).append(
                     (aid, name, before,
                      {"latitude": s["lat"], "longitude": s["lon"], "source": s["source"], "detail": s.get("detail")}))
                 done.setdefault(s["source"], []).append(aid)
-                zone = place_zone(s["lat"], s["lon"]) if local_time and lacks_zone(s.get("time_zone")) \
-                    and s.get("instant") else None
-                if zone:
-                    stamp = local_stamp(s["instant"], zone)
-                    self.immich.set_date([aid], stamp, zone)
-                    local_times.append((aid, name, before, {"date": stamp, "time_zone": zone}))
-                elif (fix_time or s.get("camera") in fix) and s.get("corrected"):
-                    stamp, tz = s["corrected"], s.get("corrected_tz")
-                    if lacks_zone(s.get("time_zone")) and s.get("instant") \
-                            and (place := place_zone(s["lat"], s["lon"])):
-                        stamp, tz = local_stamp(s["instant"], place), place
-                    self.immich.set_date([aid], stamp, tz)
-                    times.append((aid, name, before, {"date": stamp, "time_zone": tz}))
-        finally:
-            # Also after an error part-way: log, tag and clear what was written, so nothing is written twice.
+                if aid in dated:
+                    kind, new = dated[aid]
+                    date_changes[kind].append((aid, name, before, new))
+            times, local_times = date_changes["clock"], date_changes["localtime"]
             for source, changes in location_changes.items():
                 label, tag = SOURCES.get(source, (source, f"Location/{source}"))
                 self.history.log("location", source, f"Location: {label}", self._tag_value(tag), changes)
@@ -940,7 +949,6 @@ class GeoTagger:
                 tag_assets(self.immich, self._tag_value(SOURCES.get(source, ("", f"Location/{source}"))[1]), ids)
             self.store.delete_suggestions(TABLE, [aid for ids in done.values() for aid in ids])
         written = sum(len(ids) for ids in done.values())
-        progress(len(todo), len(todo))
         return {"written": written, "skipped": len(asset_ids) - len(todo), "times_fixed": len(times),
                 "local_times": len(local_times), **refusals.result(written)}
 

@@ -201,12 +201,12 @@ class Store:
 
     # --- dated ------------------------------------------------------------------------------
 
-    def save_dated(self, rec: DatedRecord) -> None:
+    def save_dated(self, *records: DatedRecord) -> None:
         with self._lock, self._db:
-            self._db.execute(
+            self._db.executemany(
                 "INSERT OR REPLACE INTO dated VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (rec.asset_id, rec.source, rec.label, rec.precision, rec.start.isoformat(),
-                 rec.end.isoformat(), rec.written.isoformat(), _now()),
+                [(rec.asset_id, rec.source, rec.label, rec.precision, rec.start.isoformat(),
+                  rec.end.isoformat(), rec.written.isoformat(), _now()) for rec in records],
             )
 
     def dated(self, asset_ids: list[str] | None = None) -> dict[str, DatedRecord]:

@@ -27,7 +27,8 @@ from .geotag import (MAX_ASSETS, RELOCATE_MIN_M, SOURCES, _TZ_SLACK, GeoTagger, 
                      looks_like_screenshot, photo_instant, place_zone)
 from .gpx import Track, TrackPoint, distance_m
 from .history import History, Refusals, iana_name, zone_of
-from .immich import Asset, ImmichClient, ImmichError
+from .immich import Asset, ImmichClient
+from .parallel import write_all
 from .service import tag_assets
 from .store import Store
 
@@ -372,33 +373,28 @@ class Corrections:
             raise ValueError("This finding is gone. Check again.")
         keys = [f"{finding_id}|{aid}" for aid in asset_ids]
         rows = self.store.suggestions(TABLE, keys)
-        old = self.history.snapshots([r["asset_id"] for r in rows.values()])
         kind = finding["kind"]
-        changes: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
-        done: list[str] = []
+        written: dict[str, tuple[str, str, dict[str, Any], dict[str, Any]]] = {}  # key → change for the history
         refusals = Refusals()
+
+        def write(key: str) -> None:
+            aid, after = rows[key]["asset_id"], rows[key]["after"]
+            name, before = self.history.before(aid)
+            if kind in DATE_KINDS:
+                self.immich.set_date([aid], after["date"], after["time_zone"])
+                new = {"date": after["date"], "time_zone": after["time_zone"]}
+            else:
+                self.immich.set_location([aid], after["lat"], after["lon"])
+                new = {"latitude": after["lat"], "longitude": after["lon"], "source": after["source"],
+                       "detail": after.get("detail")}
+            written[key] = aid, name or rows[key]["file_name"], before, new
+
         try:
-            for i, (key, r) in enumerate(rows.items()):
-                aid, after = r["asset_id"], r["after"]
-                name, before = old.get(aid, ("", {}))
-                progress(i, len(rows))
-                try:
-                    if kind in DATE_KINDS:
-                        self.immich.set_date([aid], after["date"], after["time_zone"])
-                    else:
-                        self.immich.set_location([aid], after["lat"], after["lon"])
-                except ImmichError as exc:
-                    refusals.add(aid, exc)
-                    continue
-                if kind in DATE_KINDS:
-                    new = {"date": after["date"], "time_zone": after["time_zone"]}
-                else:
-                    new = {"latitude": after["lat"], "longitude": after["lon"], "source": after["source"],
-                           "detail": after.get("detail")}
-                changes.append((aid, name or r["file_name"], before, new))
-                done.append(key)
+            write_all(rows, write, progress, failed=lambda key, exc: refusals.add(rows[key]["asset_id"], exc))
         finally:
             # Also after an error part-way: log what was written, so it can be undone and is not written twice.
+            done = [key for key in rows if key in written]
+            changes = [written[key] for key in done]
             if kind == "clock":
                 self.history.log("date", "clock", f"Clock of {finding['camera']} corrected by "
                                  f"{_format_offset(finding['offset_s'])}", None, changes)
@@ -413,7 +409,6 @@ class Corrections:
                                      self.geo._tag_value(tag), mine)
                     tag_assets(self.immich, self.geo._tag_value(tag), [c[0] for c in mine])
             self.store.delete_suggestions(TABLE, done)
-        progress(len(rows), len(rows))
         return {"written": len(done), "skipped": len(asset_ids) - len(rows), **refusals.result(len(done))}
 
     def dismiss(self, finding_id: str, asset_ids: list[str] | None = None) -> int:

@@ -288,6 +288,8 @@ def test_jobs_can_be_listed_and_cancelled(client, guesser, batch):
 
 
 def test_cancelled_write_keeps_records_consistent(client, guesser, batch, fake):
+    more = [fake.add_asset(f"more_{i}.jpg", date(1986, 8, 1), [], album="scans") for i in range(20)]
+    ids = [*batch["ids"], *more]
     calls = {"n": 0}
     real = guesser.immich.set_date
 
@@ -299,13 +301,15 @@ def test_cancelled_write_keeps_records_consistent(client, guesser, batch, fake):
                 client.app.state.jobs.cancel(j.id)
 
     guesser.immich.set_date = counting
-    job = client.post("/api/known-date", json={"asset_ids": batch["ids"], "date": "1986", "album_id": "scans"}).json()
+    job = client.post("/api/known-date", json={"asset_ids": ids, "date": "1986", "album_id": "scans"}).json()
     assert wait(client, job)["status"] == "cancelled"
-    # Exactly the one photo that was written is recorded, tagged and in the history.
+    # Exactly the photos already on their way are written, and recorded, tagged and in the history.
     assets = {a["id"]: a for a in client.get("/api/albums/scans/assets").json()["assets"]}
-    dated = [aid for aid in batch["ids"] if assets[aid]["dated"]]
-    assert len(dated) == 1 and fake.assets[dated[0]].tags == {"Metadatenmaster/Date/Manual"}
-    assert client.get("/api/history").json()[0]["count"] == 1
+    dated = {aid for aid in ids if assets[aid]["dated"]}
+    written = {aid for update in fake.date_updates for aid in update["ids"]}
+    assert dated == written and 1 <= len(written) <= 8
+    assert {aid for aid in ids if fake.assets[aid].tags} == written
+    assert client.get("/api/history").json()[0]["count"] == len(written)
 
 
 def test_undo_cannot_be_cancelled(client, batch):
