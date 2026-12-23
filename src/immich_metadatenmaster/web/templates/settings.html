@@ -142,6 +142,27 @@
     </fieldset>
   </form>
 
+  {% if configured %}
+  <section id="backup" class="settings">
+    <fieldset>
+      <legend>Backups</legend>
+      <p class="muted">{{ "Your" if multi else "The" }} History (which undo needs), GPX tracks and suggestions are backed up
+        once a day, if something changed. Everything of the last 7 days is kept, then one copy per week and per
+        month. Your photos and Immich itself are not part of it.</p>
+      <div id="backup-note" class="notice warn" hidden></div>
+      <div class="row">
+        <button type="button" id="backup-now">Back up now</button>
+        <span id="backup-status" class="muted" role="status"></span>
+      </div>
+      <div id="backup-job" class="job" hidden></div>
+      <ul id="backup-list" class="backup-list"></ul>
+      <button type="button" class="link" id="backup-more" hidden></button>
+      <p class="muted small">Stored in <code id="backup-folder"></code>. A folder on the same disk does not help if that disk
+        fails: download a copy now and then, or set <code>BACKUP_DIR</code> to a folder on another disk.</p>
+    </fieldset>
+  </section>
+  {% endif %}
+
   <p id="build" class="muted small">Immich Metadatenmaster {{ build.version }}
     {%- if build.built_at %} · built {{ build.built_at | local_time }}{% endif %}
     {%- if build.url %} · <a href="{{ build.url }}" target="_blank" rel="noopener">{{ build.short_commit }}</a>{% endif %}

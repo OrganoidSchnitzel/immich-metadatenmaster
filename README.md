@@ -275,6 +275,24 @@ Under *Settings → Who uses this tool* choose **Everyone with an Immich account
 - Sessions last 30 days and are checked with Immich every 10 minutes: a user deleted in Immich, or a
   session ended there, is logged out here as well. Changing the Immich URL logs everybody out.
 
+## Backups
+
+The tool backs up its own database once a day (if something changed): the History, which undo needs, the
+GPX tracks and the suggestions. Everything of the last 7 days is kept, then one copy per week (5) and per
+month (12). *Settings → Backups* lists them; there you can also back up now, download a copy and
+**restore** one. The present state is backed up before, so a restore can be taken back.
+
+- Restoring changes nothing in Immich. But what was written after the backup is then missing in the
+  History and can no longer be undone with the tool.
+- With several users, everyone has backups of their own data.
+- A damaged database is never backed up over good copies. If it is so damaged that it cannot be opened,
+  the newest good backup takes its place at the start; the damaged file is kept next to it.
+- Not included: your photos and Immich's own data, the settings (`config.json`, which holds the API key), the
+  calibration, and logins (Komoot).
+- The copies are in `DATA_DIR/backups/`, on the same disk as the original. To be safe if that disk fails, set
+  `BACKUP_DIR` to another folder, with Docker one that is mounted from another disk, e.g.
+  `- /mnt/other-disk/metadatenmaster:/backups` and `BACKUP_DIR=/backups`.
+
 ## History, tags and undo
 
 - Changed photos are tagged, so you can find them in Immich: `Metadatenmaster/Date/Manual`,
@@ -427,6 +445,7 @@ is shown read-only on the Settings page.
 | `UI_PASSWORD` | – | password for the web UI (instead of setting one on the Settings page) |
 | `MULTI_USER` | `false` | everyone logs in with their Immich account (see [Several users](#several-users)) |
 | `WRITE_DESCRIPTION` | `true` | add the explanation line to estimated photos |
+| `BACKUP_DIR` | `backups` in `DATA_DIR` | where the daily [backups](#backups) go, e.g. a folder on another disk |
 | `DATA_DIR` | `/data` in Docker | where settings, GPX tracks, records and the model are stored |
 
 ## Good to know
