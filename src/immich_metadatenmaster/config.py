@@ -35,9 +35,10 @@ ENV_NAMES = {
     "place_names": "PLACE_NAMES",
     "ui_password": "UI_PASSWORD",
     "multi_user": "MULTI_USER",
+    "backup_dir": "BACKUP_DIR",
 }
 # Only ever taken from the environment: never shown, never written to config.json.
-ENV_ONLY = {"ui_password"}
+ENV_ONLY = {"ui_password", "backup_dir"}
 
 # Text settings for which "" is a real value; for the others "" means "use the default".
 _EMPTY_ALLOWED = {"immich_url", "immich_api_key", "immich_public_url", "tag_root", "map_attribution", "geocoder_url"}
@@ -94,6 +95,8 @@ class Settings:
     # Everyone logs in with their own Immich account and works on their own photos (the API key and
     # the password above are then not used by the web UI).
     multi_user: bool = False
+    # Folder for the backups of the database (only from BACKUP_DIR). Empty: "backups" in the data folder.
+    backup_dir: str = ""
 
     @property
     def configured(self) -> bool:

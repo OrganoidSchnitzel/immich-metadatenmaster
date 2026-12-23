@@ -18,13 +18,13 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from .. import build as build_info, users
+from .. import backup as backup_mod, build as build_info, users
 from ..auth import COOKIE, MIN_LENGTH, SESSION_S, Auth, LoginThrottle, hash_password, password_state, \
     verify_password
 from ..config import ENV_NAMES, ENV_ONLY, Settings, env_overrides
@@ -37,7 +37,7 @@ from ..immich import Asset, ImmichClient, ImmichError
 from ..jobs import Job, JobManager
 from ..komoot import Komoot, KomootError, KomootLoginFailed, file_name as komoot_file, tour_of
 from ..overview import LibraryScan, is_list, list_title
-from ..service import AgeGuesser, SharedModels, build_guesser, report_dict
+from ..service import DB_FILE, RECOVERED_KEY, AgeGuesser, SharedModels, build_guesser, report_dict
 from ..users import LoginFailed, Sessions, User
 from ..versions import VersionDates
 
@@ -379,10 +379,14 @@ def create_app(guesser: AgeGuesser | None = None, *, settings: Settings | None =
     runtime = Runtime(settings, build, make_client, guesser)
     jobs = JobManager()
     sessions = Sessions(settings.data_dir)
+    daily = backup_mod.DailyBackups(lambda: backup_mod.all_databases(
+        runtime.settings.data_dir, runtime.settings.backup_dir, DB_FILE))
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        daily.start()
         yield
+        daily.stop()
         jobs.shutdown()
 
     app = FastAPI(title="Immich Metadatenmaster", lifespan=lifespan)
@@ -415,6 +419,7 @@ def create_app(guesser: AgeGuesser | None = None, *, settings: Settings | None =
     app.mount("/static", StaticFiles(directory=_HERE / "static"), name="static")
     app.state.runtime = runtime
     app.state.jobs = jobs
+    app.state.daily_backups = daily
 
     @app.middleware("http")
     async def csrf_guard(request: Request, call_next):
@@ -735,6 +740,45 @@ def create_app(guesser: AgeGuesser | None = None, *, settings: Settings | None =
             runtime.claim_single_user_data()
         # Turning on several users, or another Immich server (its sessions are gone): log in next.
         return {"ok": True, "login": s.multi_user and (_user.get() is None or moved)}
+
+    # --- backups ------------------------------------------------------------------------------
+
+    def backups() -> backup_mod.Backups:
+        """The backups of the logged in person's own data."""
+        guesser = g()
+        return backup_mod.Backups(guesser.store.path, backup_mod.folder_for(
+            guesser.settings.data_dir, guesser.settings.backup_dir))
+
+    def one_backup(name: str) -> backup_mod.Backup:
+        try:
+            return backups().get(name)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Unknown backup") from None
+
+    @app.get("/api/backups")
+    def list_backups() -> dict[str, Any]:
+        b = backups()
+        return {"backups": [x.to_dict() for x in b.list()], "folder": str(b.folder),
+                "error": daily.errors.get(b.database), "recovered": g().store.get_value(RECOVERED_KEY)}
+
+    @app.post("/api/backups")
+    def create_backup() -> dict[str, Any]:
+        try:
+            return daily.create(backups()).to_dict()
+        except backup_mod.BackupError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from None
+
+    @app.get("/api/backups/{name}")
+    def download_backup(name: str) -> Response:
+        return FileResponse(one_backup(name).path, media_type="application/gzip", filename=name)
+
+    @app.post("/api/backups/{name}/restore")
+    def restore_backup(name: str) -> dict[str, Any]:
+        store, b = g().store, backups()
+        one_backup(name)
+        # As a job: it waits for running ones, which write to the database. Not to be stopped half-way.
+        return submit("restore", lambda progress: b.restore(name, store), label="Restoring a backup",
+                      meta={"page": "settings"}, cancellable=False).to_dict()
 
     # --- data -------------------------------------------------------------------------------
 

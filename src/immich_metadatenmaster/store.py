@@ -104,6 +104,9 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 """
 
+# Values that are logins: backups leave them out.
+SECRET_KEYS = ("komoot",)
+
 # What the library scan found missing (bits of library_scan.flags).
 SCAN_NO_LOCATION = 1
 SCAN_NO_DATE = 2      # no capture date in the file, and none in its name
@@ -140,6 +143,7 @@ def _now() -> str:
 class Store:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
         self._db = sqlite3.connect(path, check_same_thread=False)
         self._lock = threading.Lock()
         with self._lock:
@@ -147,6 +151,19 @@ class Store:
 
     def close(self) -> None:
         self._db.close()
+
+    def replace_with(self, source: sqlite3.Connection) -> None:
+        """Replace everything with the contents of another database (a backup), except the logins."""
+        with self._lock:
+            marks = ",".join("?" * len(SECRET_KEYS))
+            try:
+                logins = self._db.execute(f"SELECT key, value FROM kv WHERE key IN ({marks})", SECRET_KEYS).fetchall()
+            except sqlite3.DatabaseError:  # damaged: that is why it is replaced
+                logins = []
+            source.backup(self._db)
+            self._db.executescript(_SCHEMA)  # tables added since the backup
+            with self._db:
+                self._db.executemany("INSERT OR REPLACE INTO kv VALUES (?, ?)", logins)
 
     # --- face ages --------------------------------------------------------------------------
 

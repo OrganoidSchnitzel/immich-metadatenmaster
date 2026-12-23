@@ -260,3 +260,17 @@ def test_two_browsers_of_the_same_person(make, fake):
         assert len(fake.tokens) == 1
         assert second.get("/api/library").status_code == 200
         assert len(app.state.built) == 1
+
+
+def test_backups_are_personal(make, tmp_path):
+    app = make(multi_user=True)
+    with browser(app) as owner, browser(app) as anna:
+        assert anna.get("/api/backups").status_code == 401
+        owner.post("/api/login", json=OWNER)
+        anna.post("/api/login", json=ANNA)
+        name = anna.post("/api/backups").json()["name"]
+        assert (tmp_path / "users" / "anna" / "backups" / name).exists()
+        assert owner.get("/api/backups").json()["backups"] == []
+        assert owner.get(f"/api/backups/{name}").status_code == 404
+        assert owner.post(f"/api/backups/{name}/restore").status_code == 404
+        assert "Your History" in anna.get("/settings").text

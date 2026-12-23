@@ -156,3 +156,70 @@ document.getElementById("pw-remove").addEventListener("click", async () => {
 });
 
 load().catch(e => { saveStatus.textContent = e.message; });
+
+// --- backups -------------------------------------------------------------------------------
+
+const backupList = document.getElementById("backup-list");  // not there before the first setup
+const BACKUPS_SHOWN = 5;
+let allBackups = false;
+
+const fmtDate = iso => new Date(iso).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+const fmtSize = n => n < 1e6 ? `${Math.max(1, Math.round(n / 1e3))} kB` : `${(n / 1e6).toFixed(1)} MB`;
+
+async function loadBackups() {
+  const data = await api("GET", "/api/backups");
+  document.getElementById("backup-folder").textContent = data.folder;
+  const note = document.getElementById("backup-note");
+  note.hidden = !data.error && !data.recovered;
+  note.textContent = data.error ? `The last backup failed: ${data.error}`
+    : data.recovered ? `The database was damaged and was replaced on ${fmtDate(data.recovered.at)} by the backup of ` +
+      `${fmtDate(data.recovered.backup)}. The damaged file was kept in the data folder.` : "";
+  const list = allBackups ? data.backups : data.backups.slice(0, BACKUPS_SHOWN);
+  backupList.innerHTML = list.map(b => `<li data-name="${esc(b.name)}" data-when="${esc(fmtDate(b.created_at))}">
+      <span>${esc(fmtDate(b.created_at))} <span class="muted small">${esc(fmtSize(b.size))}${b.kind ? " · before a restore" : ""}</span></span>
+      <span class="row"><a href="/api/backups/${encodeURIComponent(b.name)}" download>Download</a>
+        <button type="button" class="link" data-restore>Restore…</button></span></li>`).join("")
+    || `<li class="muted">No backup yet. The first one is made within a few minutes after the start.</li>`;
+  const more = document.getElementById("backup-more");
+  more.hidden = data.backups.length <= BACKUPS_SHOWN;
+  more.textContent = allBackups ? "Show fewer" : `Show all ${data.backups.length}`;
+}
+
+async function afterRestore(r) {
+  document.getElementById("backup-status").textContent = r ? `Restored the backup of ${fmtDate(r.created_at)}.` : "";
+  await loadBackups();
+}
+
+if (backupList) {
+  const status = document.getElementById("backup-status"), job = document.getElementById("backup-job");
+  document.getElementById("backup-now").addEventListener("click", async (ev) => {
+    ev.target.disabled = true;
+    status.textContent = "Backing up…";
+    try {
+      await api("POST", "/api/backups");
+      status.textContent = "Backed up.";
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      ev.target.disabled = false;
+      await loadBackups();
+    }
+  });
+  document.getElementById("backup-more").addEventListener("click", () => { allBackups = !allBackups; loadBackups(); });
+  backupList.addEventListener("click", async (ev) => {
+    const row = ev.target.closest("[data-restore]")?.closest("li");
+    if (!row) return;
+    if (!confirm(`Restore the backup of ${row.dataset.when}?\n\nThe tool's History, tracks and suggestions go back to that ` +
+        "state. Nothing changes in Immich, but changes written since then can no longer be undone here. " +
+        "The present state is backed up first, so you can go back to it.")) return;
+    status.textContent = "";
+    try {
+      const url = `/api/backups/${encodeURIComponent(row.dataset.name)}/restore`;
+      await afterRestore(await followJob(await api("POST", url), job));
+    } catch (e) {
+      alert(e.message);
+    }
+  });
+  loadBackups().catch(e => { status.textContent = e.message; });
+  resumeJob(j => j.kind === "restore", job, afterRestore);
+}

@@ -6,15 +6,17 @@ from __future__ import annotations
 import logging
 import re
 import shutil
+import sqlite3
 import threading
 from dataclasses import asdict
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
 from PIL import Image
 
+from .backup import Backups, folder_for
 from .calibration import Calibration, CalibrationReport, Sample, default_sigma, fit_calibration
 from .config import Settings
 from .dates import DateSpec, timestamps, years_between
@@ -33,6 +35,8 @@ DESCRIPTION_PREFIX = "Date estimated by Immich Metadatenmaster:"
 # Lines written by this tool's predecessor are replaced as well.
 _OLD_PREFIXES = (DESCRIPTION_PREFIX, "Date estimated by Immich Age Guesser:")
 DB_FILE = "metadatenmaster.sqlite"
+# Set when a damaged database was replaced by a backup, for the Settings page.
+RECOVERED_KEY = "recovered"
 _HARD_MIN_FACE_PX = 20
 _SCANNER = re.compile(r"scan|coolscan|opticfilm|perfection|reflecta|plustek|pacific image|wolverine|"
                       r"kodak picture saver|ls-\d|fastfoto", re.I)
@@ -459,14 +463,26 @@ def tag_assets(immich: ImmichClient, tag: str | None, asset_ids: list[str]) -> N
         log.warning("Tagging failed: %s", exc)
 
 
-def open_store(data_dir: Path) -> Store:
-    """The local store. A data folder of Immich Age Guesser is taken over (records and cached face ages)."""
+def open_store(data_dir: Path, backup_dir: str = "") -> Store:
+    """The local store. A data folder of Immich Age Guesser is taken over (records and cached face ages). If
+    the database is damaged, the newest good backup takes its place."""
     path = data_dir / DB_FILE
     legacy = data_dir / "age-guesser.sqlite"
     if not path.exists() and legacy.exists():
         log.info("Taking over %s", legacy)
         shutil.copyfile(legacy, path)
-    return Store(path)
+    try:
+        return Store(path)
+    except sqlite3.OperationalError:
+        raise  # busy, disk full, no permission …: the database itself is fine
+    except sqlite3.DatabaseError:
+        backup = Backups(path, folder_for(data_dir, backup_dir)).recover()
+        if backup is None:
+            raise
+        store = Store(path)
+        store.set_value(RECOVERED_KEY, {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                        "backup": backup.created.isoformat()})
+        return store
 
 
 def build_guesser(settings: Settings, immich: ImmichClient | None = None) -> AgeGuesser:
@@ -474,7 +490,7 @@ def build_guesser(settings: Settings, immich: ImmichClient | None = None) -> Age
     local store in DATA_DIR."""
     if immich is None:
         immich = ImmichClient(settings.immich_url, settings.immich_api_key)
-    return AgeGuesser(settings, immich, open_store(settings.data_dir))
+    return AgeGuesser(settings, immich, open_store(settings.data_dir, settings.backup_dir))
 
 
 class SharedModels:
