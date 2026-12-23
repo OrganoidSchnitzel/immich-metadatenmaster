@@ -240,8 +240,8 @@ description, for example:
   <kbd>A</kbd> selects all, <kbd>Esc</kbd> clears. On the Locations page, **Select day** selects a whole day.
 - **Moving a photo on the map:** drag its dot.
 - **Long jobs** (estimating, searching, writing) run on the server: you can close or reload the page,
-  the progress shows up again, and the top bar shows what is running. **Cancel** stops a job; what
-  was already written stays written and is in the History.
+  the progress shows up again, and the top bar shows what is running. Up to four photos are written at
+  the same time. **Cancel** stops a job; what was already written stays written and is in the History.
 - **Videos** are dated too (e.g. `VID-20190713-WA0001.mp4` from WhatsApp).
 - **Light or dark:** the UI follows your system; the moon/sun button in the top bar switches it (remembered
   per browser). On narrow screens the menu opens with the ☰ button.
