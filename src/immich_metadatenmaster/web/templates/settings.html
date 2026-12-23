@@ -141,6 +141,11 @@
       </div>
     </fieldset>
   </form>
+
+  <p id="build" class="muted small">Immich Metadatenmaster {{ build.version }}
+    {%- if build.built_at %} · built {{ build.built_at | local_time }}{% endif %}
+    {%- if build.url %} · <a href="{{ build.url }}" target="_blank" rel="noopener">{{ build.short_commit }}</a>{% endif %}
+    {%- if not build.url %} · not an official Docker image{% endif %}</p>
 </section>
 {% endblock %}
 {% block scripts %}<script src="{{ url_for('static', path='settings.js') }}"></script>{% endblock %}
