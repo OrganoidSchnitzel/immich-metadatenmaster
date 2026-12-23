@@ -150,7 +150,9 @@ def test_check_via_web(fake, guesser, hike):
     from test_web import wait
 
     with TestClient(create_app(guesser), headers={"X-Metadatenmaster": "1"}) as c:
-        assert "Check &amp; fix" in c.get("/check").text
+        page = c.get("/check").text
+        assert "Check &amp; fix" in page and 'data-tiles="https://tile.openstreetmap.org/' in page
+        assert c.get("/static/movemap.js").status_code == 200
         assert c.get("/api/check").json() == {"created_at": None}
         job = c.post("/api/check", json={}).json()
         assert job["meta"] == {"page": "check"} and wait(c, job)["status"] == "done"

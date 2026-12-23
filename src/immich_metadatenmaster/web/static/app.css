@@ -550,3 +550,11 @@ dialog.sync::backdrop { background: rgba(0, 0, 0, 0.5); }
   .camera-table td:first-child { flex: 1 1 100%; }
   .camera-table td:last-child { white-space: normal; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 }
+
+/* Before and after on a map (Check & fix). */
+.map.movemap { height: 340px; min-height: 0; margin-top: 12px; z-index: 0; }
+.finding .legend { align-items: center; margin-bottom: 4px; }
+.line-key { display: inline-block; width: 16px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: 3px; background: #7c3aed; opacity: 0.7; }
+.movemap-popup { display: flex; flex-direction: column; gap: 4px; width: 160px; overflow-wrap: anywhere; }
+.movemap-popup img { width: 160px; height: 120px; object-fit: cover; border-radius: 8px; background: var(--subtle); }
+@media (max-width: 640px) { .map.movemap { height: 260px; } }

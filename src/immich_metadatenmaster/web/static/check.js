@@ -9,7 +9,9 @@ const SHOWN = 48;  // photo cards per finding before "Show all"
 // finding id -> selected asset ids (all at first), and findings showing all their photos.
 const chosen = new Map();
 const expanded = new Set();
+const maps = new Map();  // finding id -> its MoveMap, kept when the page is rendered again
 let data = null;
+let tracks = [];
 let note = "";  // the outcome of the last fix
 
 function plural(n, word) { return `${n} ${word}${n === 1 ? "" : "s"}`; }
@@ -70,12 +72,96 @@ function evidenceHtml(f) {
     </figure>`).join("")}</div>`;
 }
 
+const VERB = { clock: "Correct the times", local_time: "Set the local time", add_track: "Add the locations" };
+const hasMap = f => ["move_track", "move_nearby", "add_track"].includes(f.kind);
+
+function mapHtml(f) {
+  if (!hasMap(f)) return "";
+  const moves = f.kind !== "add_track";
+  return `<div class="map movemap" data-map></div>
+    <div class="legend">
+      ${moves ? `<span><i class="dot d-located"></i>Now in Immich</span>` : ""}
+      <span><i class="dot d-${f.kind === "move_nearby" ? "nearby" : "gpx"}"></i>After the fix</span>
+      ${tripTracks(f).length ? `<span><i class="line-key"></i>GPX track</span>` : ""}
+      ${moves ? `<span>Zoom to: <button type="button" class="link" data-show="all">everything</button> ·
+        <button type="button" class="link" data-show="new">new positions</button></span>` : ""}
+    </div>`;
+}
+
+function tripTracks(f) {
+  const trip = data.trips[f.trip];
+  const lo = Date.parse(trip.start), hi = Date.parse(trip.end);
+  return tracks.filter(t => t.start && t.line.length && Date.parse(t.start) <= hi && Date.parse(t.end) >= lo);
+}
+
+// Maps are drawn when they come into view: a check can have many findings.
+const mapSight = new IntersectionObserver(entries => {
+  for (const e of entries) {
+    if (!e.isIntersecting) continue;
+    mapSight.unobserve(e.target);
+    drawMap(e.target);
+  }
+}, { rootMargin: "300px" });
+
+function drawMap(place) {
+  const f = finding(place.closest("section.finding").dataset.finding);
+  const map = new MoveMap({
+    tiles: app.dataset.tiles, attribution: app.dataset.attribution, tracks: tripTracks(f), items: f.items,
+    color: getComputedStyle(document.documentElement).getPropertyValue(f.kind === "move_nearby" ? "--src-nearby" : "--src-gpx").trim(),
+    isSelected: id => chosen.get(f.id).has(id),
+    toggle: id => toggle(f, id),
+    popupHtml: it => changeHtml(f, it),
+  });
+  maps.set(f.id, map);
+  place.replaceWith(map.el);
+  map.draw();
+}
+
+/** After rendering: put the maps back in their places, and watch for those still to be drawn. */
+function placeMaps() {
+  mapSight.disconnect();
+  resultsEl.querySelectorAll("[data-map]").forEach(place => {
+    const map = maps.get(place.closest("section.finding").dataset.finding);
+    if (map) { place.replaceWith(map.el); map.refresh(); } else mapSight.observe(place);
+  });
+}
+
+/** Forget the maps of findings that are gone or have fewer photos now. */
+function dropMaps() {
+  for (const [id, map] of maps) {
+    const f = data.findings && finding(id);
+    if (f && f.items.length === map.opts.items.length) continue;
+    map.remove();
+    maps.delete(id);
+  }
+}
+
+function toggle(f, id) {
+  const sel = chosen.get(f.id);
+  sel.has(id) ? sel.delete(id) : sel.add(id);
+  updateSelection(f);
+}
+
+/** Show which photos of a finding are selected, without building the page again. */
+function updateSelection(f) {
+  const sel = chosen.get(f.id);
+  const section = resultsEl.querySelector(`section.finding[data-finding="${CSS.escape(f.id)}"]`);
+  section.querySelectorAll("article.card").forEach(c => c.classList.toggle("selected", sel.has(c.dataset.id)));
+  const fix = section.querySelector("[data-fix]");
+  fix.disabled = !sel.size;
+  fix.textContent = fixLabel(f);
+  section.querySelector("[data-dismiss]").textContent = dismissLabel(f);
+  maps.get(f.id)?.refresh();
+}
+
+function fixLabel(f) { return `${VERB[f.kind] || "Move them"} (${chosen.get(f.id).size})`; }
+function dismissLabel(f) { return `Leave ${chosen.get(f.id).size === f.items.length ? "all" : "selected"} as is`; }
+
 function findingHtml(f) {
   if (!chosen.has(f.id)) chosen.set(f.id, new Set(f.items.map(it => it.asset_id)));
   const sel = chosen.get(f.id);
   const all = expanded.has(f.id);
   const items = all ? f.items : f.items.slice(0, SHOWN);
-  const verb = { clock: "Correct the times", local_time: "Set the local time", add_track: "Add the locations" }[f.kind] || "Move them";
   return `<section class="panel finding" data-finding="${esc(f.id)}">
       <div class="finding-head">
         <span class="finding-icon">${icon(KIND_ICON[f.kind] || "info")}</span>
@@ -85,10 +171,10 @@ function findingHtml(f) {
           ${f.confidence !== "high" ? `<p class="conf-${esc(f.confidence)} small">${esc(f.confidence)} confidence – look at the photos before fixing.</p>` : ""}
         </div>
       </div>
-      ${evidenceHtml(f)}
+      ${evidenceHtml(f)}${mapHtml(f)}
       <div class="row finding-actions">
-        <button type="button" class="primary" data-fix ${sel.size ? "" : "disabled"}>${esc(verb)} (${sel.size})</button>
-        <button type="button" data-dismiss>Leave ${sel.size === f.items.length ? "all" : "selected"} as is</button>
+        <button type="button" class="primary" data-fix ${sel.size ? "" : "disabled"}>${esc(fixLabel(f))}</button>
+        <button type="button" data-dismiss>${esc(dismissLabel(f))}</button>
         <span class="muted small">Select: <button type="button" class="link" data-all>all</button> ·
           <button type="button" class="link" data-none>none</button></span>
       </div>
@@ -122,10 +208,20 @@ function render() {
         ${findings.length ? findings.map(findingHtml).join("") : `<p class="ok-line">${icon("check-circle")} Nothing to fix here.</p>`}
       </div>`;
   }).join("");
+  placeMaps();
 }
 
 async function load() {
-  data = await api("GET", "/api/check");
+  // Without the tracks the maps still show the photos.
+  const before = data?.created_at;
+  [data, tracks] = await Promise.all([api("GET", "/api/check"), api("GET", "/api/tracks").catch(() => [])]);
+  if (before !== data.created_at) {  // another check: nothing of the old one counts any more
+    chosen.clear();
+    expanded.clear();
+    maps.forEach(m => m.remove());
+    maps.clear();
+  }
+  dropMaps();
   render();
 }
 
@@ -137,13 +233,12 @@ resultsEl.addEventListener("click", async (ev) => {
   const f = finding(box.closest("section.finding").dataset.finding);
   const sel = chosen.get(f.id);
   const card = ev.target.closest("article.card");
-  if (card) {
-    sel.has(card.dataset.id) ? sel.delete(card.dataset.id) : sel.add(card.dataset.id);
-    render();
-    return;
-  }
-  if (ev.target.closest("[data-all]")) { f.items.forEach(it => sel.add(it.asset_id)); render(); }
-  if (ev.target.closest("[data-none]")) { sel.clear(); render(); }
+  if (card) { toggle(f, card.dataset.id); return; }
+  if (ev.target.closest(".movemap")) return;  // the map handles its own clicks
+  const show = ev.target.closest("[data-show]");
+  if (show) maps.get(f.id)?.show(show.dataset.show);
+  if (ev.target.closest("[data-all]")) { f.items.forEach(it => sel.add(it.asset_id)); updateSelection(f); }
+  if (ev.target.closest("[data-none]")) { sel.clear(); updateSelection(f); }
   if (ev.target.closest("[data-more]")) { expanded.add(f.id); render(); }
   if (ev.target.closest("[data-dismiss]")) {
     const ids = sel.size === f.items.length ? null : [...sel];
@@ -169,6 +264,12 @@ resultsEl.addEventListener("click", async (ev) => {
   }
 });
 
+/** The photo the mouse is on stands out on the map. */
+resultsEl.addEventListener("mouseover", (ev) => {
+  const section = ev.target.closest("section.finding");
+  if (section) maps.get(section.dataset.finding)?.highlight(ev.target.closest("article.card")?.dataset.id ?? null);
+});
+
 checkForm.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const f = checkForm.elements;
@@ -180,9 +281,7 @@ checkForm.addEventListener("submit", async (ev) => {
       camera_tz: f.camera_tz.value.trim() || null,
     });
     await followJob(job, document.getElementById("check-job"), "Checking");
-    chosen.clear();
     note = "";
-    expanded.clear();
     await load();
   } catch (e) {
     if (e.cancelled) return;
@@ -196,13 +295,12 @@ try {
     Intl.supportedValuesOf("timeZone").map(z => `<option value="${esc(z)}">`).join("");
 } catch (e) { /* older browsers: free text only */ }
 
-api("GET", "/api/tracks").then(tracks => {
+load().then(() => {
   const timed = tracks.filter(t => t.start);
   document.getElementById("track-count").textContent = timed.length
     ? `(${plural(timed.length, "track")}, ${fmtDay(timed.map(t => t.start).sort()[0])} – ${fmtDay(timed.map(t => t.end).sort().at(-1))})`
     : "(no tracks with times yet: upload them on the Locations page)";
   if (!timed.length) checkForm.elements.use_tracks.checked = false;
-}).catch(() => {});
-load().catch(e => { resultsEl.innerHTML = `<div class="notice error">${esc(e.message)}</div>`; });
+}).catch(e => { resultsEl.innerHTML = `<div class="notice error">${esc(e.message)}</div>`; });
 resumeJob(j => j.kind === "check", document.getElementById("check-job"), load);
 resumeJob(j => j.kind === "check-fix", document.getElementById("check-job"), load);
