@@ -1,8 +1,10 @@
 {% extends "base.html" %}
 {% from "_macros.html" import icon %}
 {% block title %}Check & fix{% endblock %}
+{% block head %}<link rel="stylesheet" href="{{ url_for('static', path='vendor/leaflet/leaflet.css') }}">{% endblock %}
 {% block content %}
-<div id="app" data-tz="{{ timezone }}" data-immich="{{ immich_url }}">
+<div id="app" data-tz="{{ timezone }}" data-immich="{{ immich_url }}" data-tiles="{{ tile_url }}"
+     data-attribution="{{ attribution }}">
   <div class="section-head">
     <h1>Check &amp; fix</h1>
     <span class="muted">Finds mistakes in the dates and locations already in Immich, and suggests a fix for each.</span>
@@ -57,4 +59,6 @@
   <div id="results"></div>
 </div>
 {% endblock %}
-{% block scripts %}<script src="{{ url_for('static', path='check.js') }}"></script>{% endblock %}
+{% block scripts %}<script src="{{ url_for('static', path='vendor/leaflet/leaflet.js') }}"></script>
+<script src="{{ url_for('static', path='movemap.js') }}"></script>
+<script src="{{ url_for('static', path='check.js') }}"></script>{% endblock %}

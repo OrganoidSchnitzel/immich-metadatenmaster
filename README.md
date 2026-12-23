@@ -151,7 +151,9 @@ of your GPX tracks and/or a time range) and click **Check**. The results are gro
 | **No location, but fits a GPX track** once the camera's clock is corrected | Add the location |
 
 Each finding explains itself, says how sure it is, and shows the photos with what changes (e.g.
-`12:20 → 10:20`, *moves 3.3 km*). Untick photos to leave them out, click the button to fix the rest,
+`12:20 → 10:20`, *moves 3.3 km*). Location findings come with a **map**: grey is where a photo is now, coloured where it would go, with your
+GPX track. Point at a photo to see its move, or click a dot to see the photo and leave it out.
+Untick photos to leave them out, click the button to fix the rest,
 or **Leave as is**. Your phone's own GPS positions are never moved, and cameras whose clock cannot be
 checked (no phone photos of the same moments) get no time fixes. Every fix is logged in **History**
 and can be undone there.

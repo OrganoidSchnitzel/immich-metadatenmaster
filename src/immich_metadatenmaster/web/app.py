@@ -548,7 +548,8 @@ def create_app(guesser: AgeGuesser | None = None, *, settings: Settings | None =
     @app.get("/check", response_class=HTMLResponse, dependencies=[Depends(setup_redirect)])
     def check_page(request: Request) -> Response:
         s = g().settings
-        return page(request, "check.html", timezone=s.timezone, immich_url=s.public_url)
+        return page(request, "check.html", timezone=s.timezone, immich_url=s.public_url,
+                    tile_url=s.map_tile_url, attribution=s.map_attribution)
 
     @app.get("/history", response_class=HTMLResponse, dependencies=[Depends(setup_redirect)])
     def history_page(request: Request) -> Response:
