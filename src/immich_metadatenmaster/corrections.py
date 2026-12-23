@@ -26,10 +26,8 @@ from .config import Settings
 from .geotag import (MAX_ASSETS, RELOCATE_MIN_M, SOURCES, _TZ_SLACK, GeoTagger, _Located, _format_offset, lacks_zone,
                      looks_like_screenshot, photo_instant, place_zone)
 from .gpx import Track, TrackPoint, distance_m
-from .history import History, Refusals, iana_name, zone_of
+from .history import Change, History, iana_name, zone_of
 from .immich import Asset, ImmichClient
-from .parallel import write_all
-from .service import tag_assets
 from .store import Store
 
 Progress = Callable[[int, int], None]
@@ -374,42 +372,25 @@ class Corrections:
         keys = [f"{finding_id}|{aid}" for aid in asset_ids]
         rows = self.store.suggestions(TABLE, keys)
         kind = finding["kind"]
-        written: dict[str, tuple[str, str, dict[str, Any], dict[str, Any]]] = {}  # key → change for the history
-        refusals = Refusals()
+        fixes = {r["asset_id"]: r for r in rows.values()}
 
-        def write(key: str) -> None:
-            aid, after = rows[key]["asset_id"], rows[key]["after"]
-            name, before = self.history.before(aid)
+        def plan(aid: str, before: dict[str, Any]) -> list[Change]:
+            after = fixes[aid]["after"]
             if kind in DATE_KINDS:
-                self.immich.set_date([aid], after["date"], after["time_zone"])
-                new = {"date": after["date"], "time_zone": after["time_zone"]}
-            else:
-                self.immich.set_location([aid], after["lat"], after["lon"])
-                new = {"latitude": after["lat"], "longitude": after["lon"], "source": after["source"],
-                       "detail": after.get("detail")}
-            written[key] = aid, name or rows[key]["file_name"], before, new
+                source, label = ("clock", f"Clock of {finding['camera']} corrected by "
+                                          f"{_format_offset(finding['offset_s'])}") if kind == "clock" \
+                    else ("localtime", "Local time of the place")
+                return [Change("date", source, label, None, {"date": after["date"], "time_zone": after["time_zone"]})]
+            source = after["source"]
+            label, tag = SOURCES.get(source, (source, f"Location/{source}"))
+            verb = "added" if kind == "add_track" else "moved"
+            return [Change("location", source, f"Location: {label} ({verb} by Check & fix)", self.geo._tag_value(tag), {
+                "latitude": after["lat"], "longitude": after["lon"], "source": source, "detail": after.get("detail")})]
 
-        try:
-            write_all(rows, write, progress, failed=lambda key, exc: refusals.add(rows[key]["asset_id"], exc))
-        finally:
-            # Also after an error part-way: log what was written, so it can be undone and is not written twice.
-            done = [key for key in rows if key in written]
-            changes = [written[key] for key in done]
-            if kind == "clock":
-                self.history.log("date", "clock", f"Clock of {finding['camera']} corrected by "
-                                 f"{_format_offset(finding['offset_s'])}", None, changes)
-            elif kind == "local_time":
-                self.history.log("date", "localtime", "Local time of the place", None, changes)
-            else:
-                for source in sorted({r["after"]["source"] for r in rows.values()}):
-                    label, tag = SOURCES.get(source, (source, f"Location/{source}"))
-                    mine = [c for c in changes if c[3]["source"] == source]
-                    verb = "Added" if kind == "add_track" else "Moved"
-                    self.history.log("location", source, f"Location: {label} ({verb.lower()} by Check & fix)",
-                                     self.geo._tag_value(tag), mine)
-                    tag_assets(self.immich, self.geo._tag_value(tag), [c[0] for c in mine])
-            self.store.delete_suggestions(TABLE, done)
-        return {"written": len(done), "skipped": len(asset_ids) - len(rows), **refusals.result(len(done))}
+        out = self.history.write(
+            list(fixes), plan, progress, names=lambda aid: fixes[aid]["file_name"],
+            settled=lambda ids: self.store.delete_suggestions(TABLE, [f"{finding_id}|{aid}" for aid in ids]))
+        return {"written": len(out.changes), "skipped": len(set(asset_ids)) - len(fixes), **out.refused()}
 
     def dismiss(self, finding_id: str, asset_ids: list[str] | None = None) -> int:
         """Leave these photos as they are (all of the finding without ids)."""

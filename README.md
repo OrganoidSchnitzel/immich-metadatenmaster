@@ -242,6 +242,9 @@ description, for example:
 - **Long jobs** (estimating, searching, writing) run on the server: you can close or reload the page,
   the progress shows up again, and the top bar shows what is running. Up to four photos are written at
   the same time. **Cancel** stops a job; what was already written stays written and is in the History.
+  Changes are noted in the History before they are written. So if the tool is stopped or killed in the
+  middle of a job (an update, a power cut), nothing is lost: when you next open it, it asks Immich which of
+  the last photos were still written. That entry is marked *(interrupted)* and can be undone as usual.
 - **Videos** are dated too (e.g. `VID-20190713-WA0001.mp4` from WhatsApp).
 - **Light or dark:** the UI follows your system; the moon/sun button in the top bar switches it (remembered
   per browser). On narrow screens the menu opens with the ☰ button.

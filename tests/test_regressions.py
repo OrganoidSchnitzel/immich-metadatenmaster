@@ -265,10 +265,10 @@ def test_a_wrong_earlier_correction_is_found(fake, checker, guesser):
     """The clock was right, but its photos were "corrected" by an hour (e.g. with another trip's offset)."""
     canon = moments(fake, "2024-01-20", timedelta(0), located=True)
     for aid in canon:
-        before = guesser.history.snapshots([aid])
+        before = guesser.history._before(aid)
         stamp = (datetime.fromisoformat(fake.assets[aid].local_datetime[:19]) + timedelta(hours=1)).isoformat()
         guesser.immich.set_date([aid], stamp + ".000+01:00", "Europe/Berlin")
-        guesser.history.log("date", "clock", "x", None, [(aid, *before[aid], {"date": stamp + ".000+01:00"})])
+        guesser.store.add_changes("date", "clock", "x", None, [(aid, *before, {"date": stamp + ".000+01:00"})])
     found = checker.scan(CheckOptions(camera_tz="Europe/Berlin", use_tracks=False,
                                       start=datetime(2024, 1, 20, tzinfo=UTC),
                                       end=datetime(2024, 1, 21, tzinfo=UTC)))["findings"]

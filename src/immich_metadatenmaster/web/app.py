@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import threading
 import time
@@ -238,6 +239,10 @@ def local_time(value: str | None, tz_name: str) -> str:
     return dt.astimezone(zone).strftime("%Y-%m-%d %H:%M")
 
 
+# After this long, check interrupted jobs again if Immich could not be asked.
+RECOVER_AGAIN_S = 60.0
+
+
 @dataclass
 class Workspace:
     """What one person works with: their Immich connection and their own local data."""
@@ -248,6 +253,8 @@ class Workspace:
     versions: VersionDates
     library: LibraryScan
     corrections: Corrections
+    # When to look for jobs an earlier start of the tool did not finish (time.monotonic).
+    check_at: float = 0.0
 
     @classmethod
     def of(cls, owner: str, g: AgeGuesser) -> "Workspace":
@@ -392,7 +399,21 @@ def create_app(guesser: AgeGuesser | None = None, *, settings: Settings | None =
     app = FastAPI(title="Immich Metadatenmaster", lifespan=lifespan)
 
     def workspace() -> Workspace:
-        return runtime.workspace(_user.get())
+        ws = runtime.workspace(_user.get())
+        if time.monotonic() >= ws.check_at:
+            ws.check_at = math.inf
+            if ws.guesser.store.interrupted_batches():  # before any other job
+
+                def recover(progress: Callable[[int, int], None]) -> dict[str, int]:
+                    try:
+                        return ws.guesser.history.recover(progress=progress)
+                    except Exception:  # e.g. Immich is still starting, too
+                        ws.check_at = time.monotonic() + RECOVER_AGAIN_S
+                        raise
+
+                submit("recover", recover, label="Checking an interrupted job", meta={"page": "history"},
+                       cancellable=False)
+        return ws
 
     def g() -> AgeGuesser:
         return workspace().guesser
@@ -774,10 +795,16 @@ def create_app(guesser: AgeGuesser | None = None, *, settings: Settings | None =
 
     @app.post("/api/backups/{name}/restore")
     def restore_backup(name: str) -> dict[str, Any]:
-        store, b = g().store, backups()
+        ws, b = workspace(), backups()
         one_backup(name)
+
+        def restore(progress: Callable[[int, int], None]) -> Any:
+            result = b.restore(name, ws.guesser.store)
+            ws.check_at = 0.0  # the backup may have been made in the middle of a job
+            return result
+
         # As a job: it waits for running ones, which write to the database. Not to be stopped half-way.
-        return submit("restore", lambda progress: b.restore(name, store), label="Restoring a backup",
+        return submit("restore", restore, label="Restoring a backup",
                       meta={"page": "settings"}, cancellable=False).to_dict()
 
     # --- data -------------------------------------------------------------------------------

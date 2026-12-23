@@ -6,11 +6,15 @@ import contextvars
 import logging
 import threading
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 log = logging.getLogger(__name__)
+
+
+# How long a stopping tool waits for the running job. Docker kills it after 10 s by default.
+STOP_TIMEOUT_S = 7.0
 
 
 class JobCancelled(Exception):
@@ -49,6 +53,7 @@ class JobManager:
     _jobs: dict[str, Job] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _pool: ThreadPoolExecutor = field(default_factory=lambda: ThreadPoolExecutor(max_workers=1))
+    _futures: set[Future[None]] = field(default_factory=set)
 
     def submit(self, kind: str, fn: Callable[[Callable[[int, int], None]], Any], *, label: str = "",
                meta: dict[str, Any] | None = None, cancellable: bool = True, owner: str = "") -> Job:
@@ -84,7 +89,9 @@ class JobManager:
                 job.status = "failed"
 
         # In the context of the request that started it (e.g. who is logged in).
-        self._pool.submit(contextvars.copy_context().run, run)
+        future = self._pool.submit(contextvars.copy_context().run, run)
+        self._futures.add(future)
+        future.add_done_callback(self._futures.discard)
         return job
 
     def get(self, job_id: str, owner: str = "") -> Job | None:
@@ -95,6 +102,10 @@ class JobManager:
     def active(self, owner: str = "") -> list[Job]:
         with self._lock:
             return [j for j in self._jobs.values() if j.active and j.owner == owner]
+
+    def all_active(self) -> list[Job]:
+        with self._lock:
+            return [j for j in self._jobs.values() if j.active]
 
     def cancel(self, job_id: str, owner: str = "") -> Job | None:
         """Ask a job to stop. Returns None if there is no such job; raises ValueError if it cannot stop."""
@@ -110,4 +121,10 @@ class JobManager:
         return job
 
     def shutdown(self) -> None:
+        """The tool stops: the running job finishes the photos on their way and ends like a cancelled one. One
+        that cannot be cancelled goes on for as long as there is time."""
+        for job in self.all_active():
+            if job.cancellable:
+                job.cancel_requested = True
         self._pool.shutdown(wait=False, cancel_futures=True)
+        wait(list(self._futures), timeout=STOP_TIMEOUT_S)

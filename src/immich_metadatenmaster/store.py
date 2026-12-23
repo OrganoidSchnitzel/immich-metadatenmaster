@@ -6,10 +6,17 @@ import json
 import re
 import sqlite3
 import threading
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS face_age (
@@ -80,6 +87,15 @@ CREATE TABLE IF NOT EXISTS change (
     new TEXT NOT NULL,             -- JSON: what was written
     PRIMARY KEY (batch_id, asset_id)
 );
+CREATE TABLE IF NOT EXISTS open_batch (
+    batch_id INTEGER PRIMARY KEY,  -- a change_batch still being written
+    run TEXT NOT NULL              -- by which start of the tool: after a restart it was interrupted
+);
+CREATE TABLE IF NOT EXISTS planned_change (
+    batch_id INTEGER NOT NULL,     -- a change noted before it is written: whether it was is not known yet
+    asset_id TEXT NOT NULL,
+    PRIMARY KEY (batch_id, asset_id)
+);
 CREATE TABLE IF NOT EXISTS no_location (
     asset_id TEXT PRIMARY KEY,     -- marked by the user: a location makes no sense (screenshots, ...)
     file_name TEXT NOT NULL,
@@ -104,6 +120,12 @@ CREATE TABLE IF NOT EXISTS kv (
 );
 """
 
+class StoreBusy(RuntimeError):
+    """Another process is writing changes."""
+
+
+# This start of the tool (see open_batch).
+RUN = uuid.uuid4().hex
 # Values that are logins: backups leave them out.
 SECRET_KEYS = ("komoot",)
 
@@ -164,6 +186,8 @@ class Store:
             self._db.executescript(_SCHEMA)  # tables added since the backup
             with self._db:
                 self._db.executemany("INSERT OR REPLACE INTO kv VALUES (?, ?)", logins)
+                # A job that was writing when the backup was made is not going on in this database.
+                self._db.execute("UPDATE open_batch SET run = ''")
 
     # --- face ages --------------------------------------------------------------------------
 
@@ -314,6 +338,72 @@ class Store:
                                   for aid, name, old, new in changes])
             self._scan_written(kind, changes)
         return batch_id
+
+    # A job notes its changes here before it writes them, so that they can be undone whatever happens to it.
+
+    def plan_changes(self, batches: dict[tuple[str, str, str, str | None], int],
+                     changes: list[tuple[tuple[str, str, str, str | None], str, str, dict[str, Any], dict[str, Any]]]
+                     ) -> None:
+        """Log changes about to be written: (batch, asset_id, file_name, old, new) each. A batch is given by its
+        (kind, source, label, tag); `batches` holds the ids of those started, new ones are added."""
+        with self._lock, self._db:
+            for key in dict.fromkeys(c[0] for c in changes):
+                if key not in batches:
+                    cur = self._db.execute("INSERT INTO change_batch (kind, source, label, tag, created_at) "
+                                           "VALUES (?, ?, ?, ?, ?)", (*key, _now()))
+                    batches[key] = int(cur.lastrowid or 0)
+                    self._db.execute("INSERT INTO open_batch VALUES (?, ?)", (batches[key], RUN))
+            self._db.executemany("INSERT OR REPLACE INTO change VALUES (?, ?, ?, ?, ?)",
+                                 [(batches[key], aid, name, json.dumps(old), json.dumps(new))
+                                  for key, aid, name, old, new in changes])
+            self._db.executemany("INSERT OR REPLACE INTO planned_change VALUES (?, ?)",
+                                 [(batches[key], aid) for key, aid, *_ in changes])
+
+    def settle_changes(self, results: list[tuple[int, str, bool]]) -> None:
+        """Planned changes (batch id, asset id) were written, or not: those are taken out again."""
+        with self._lock, self._db:
+            self._db.executemany("DELETE FROM planned_change WHERE batch_id = ? AND asset_id = ?",
+                                 [(batch, aid) for batch, aid, _ in results])
+            self._db.executemany("DELETE FROM change WHERE batch_id = ? AND asset_id = ?",
+                                 [(batch, aid) for batch, aid, written in results if not written])
+            for batch, aid, written in results:
+                if written:
+                    kind, new = self._db.execute(
+                        "SELECT b.kind, c.new FROM change c JOIN change_batch b ON b.id = c.batch_id "
+                        "WHERE c.batch_id = ? AND c.asset_id = ?", (batch, aid)).fetchone()
+                    self._scan_written(kind, [(aid, "", {}, json.loads(new))])
+
+    def close_batches(self, batch_ids: list[int], *, interrupted: bool = False) -> None:
+        """These batches are complete (as far as they got). Empty ones disappear."""
+        with self._lock, self._db:
+            ids = [(i,) for i in batch_ids]
+            self._db.executemany("DELETE FROM open_batch WHERE batch_id = ?", ids)
+            self._db.executemany("DELETE FROM change_batch WHERE id = ? AND NOT EXISTS "
+                                 "(SELECT 1 FROM change WHERE batch_id = change_batch.id)", ids)
+            if interrupted:
+                self._db.executemany("UPDATE change_batch SET label = label || ' (interrupted)' WHERE id = ?", ids)
+
+    @contextmanager
+    def writing(self, *, alone: bool = False) -> Iterator[None]:
+        """Held while changes are written, so that no other process (the command line next to the web app) takes
+        them for interrupted. With `alone`: raises StoreBusy if another process is writing. The system releases
+        the lock when a process ends, however it ends."""
+        if fcntl is None:  # Windows
+            yield
+            return
+        with open(f"{self.path}.lock", "w") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB if alone else fcntl.LOCK_SH)
+            except BlockingIOError:
+                raise StoreBusy("Another job is writing at the moment.") from None
+            yield
+
+    def interrupted_batches(self) -> dict[int, list[str]]:
+        """Batches an earlier start of the tool did not finish, with the photos not known to be written."""
+        with self._lock:
+            ids = [r[0] for r in self._db.execute("SELECT batch_id FROM open_batch WHERE run != ?", (RUN,))]
+            return {i: [r[0] for r in self._db.execute("SELECT asset_id FROM planned_change WHERE batch_id = ?", (i,))]
+                    for i in ids}
 
     def change_batches(self, limit: int = 200) -> list[dict[str, Any]]:
         with self._lock:
