@@ -19,10 +19,8 @@ from tzfpy import get_tz
 from . import clocks
 from .config import Settings
 from .gpx import GpxError, ParsedGpx, Track, TrackPoint, distance_m, parse_gpx, simplify, total_distance_m, with_times
-from .history import History, Refusals, iana_name, zone_of
+from .history import Change, History, iana_name, zone_of
 from .immich import Asset, ImmichClient, ImmichError
-from .parallel import write_all
-from .service import tag_assets
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -893,64 +891,31 @@ class GeoTagger:
         # (0, 0) is never suggested, and Immich would take it for "no location".
         todo = [aid for aid in asset_ids if (stored.get(aid) or {}).get("status") == "ok"
                 and (stored[aid]["lat"], stored[aid]["lon"]) != (0, 0)]
-        refusals = Refusals()
-        old: dict[str, tuple[str, dict[str, Any]]] = {}
-        located: set[str] = set()
-        dated: dict[str, tuple[str, dict[str, Any]]] = {}  # photo → "clock" or "localtime", what was written
+        offsets = {stored[aid].get("offset_s", 0) for aid in todo
+                   if (fix_time or stored[aid].get("camera") in fix) and stored[aid].get("corrected")}
+        clock = f"Clock corrected by {_format_offset(offsets.pop())}" if len(offsets) == 1 \
+            else f"Clock corrected ({len(offsets)} different offsets)"
 
-        def write(aid: str) -> None:
+        def plan(aid: str, before: dict[str, Any]) -> list[Change]:
             s = stored[aid]
-            old[aid] = self.history.before(aid)
-            self.immich.set_location([aid], s["lat"], s["lon"])
-            located.add(aid)
-            lacks = lacks_zone(s.get("time_zone")) and s.get("instant")
-            if local_time and lacks and (place := place_zone(s["lat"], s["lon"])):
-                kind, stamp, tz = "localtime", local_stamp(s["instant"], place), place
+            label, tag = SOURCES.get(s["source"], (s["source"], f"Location/{s['source']}"))
+            changes = [Change("location", s["source"], f"Location: {label}", self._tag_value(tag), {
+                "latitude": s["lat"], "longitude": s["lon"], "source": s["source"], "detail": s.get("detail")})]
+            place = place_zone(s["lat"], s["lon"]) if lacks_zone(s.get("time_zone")) and s.get("instant") else None
+            if local_time and place:
+                changes.append(Change("date", "localtime", "Local time of the place", None,
+                                      {"date": local_stamp(s["instant"], place), "time_zone": place}))
             elif (fix_time or s.get("camera") in fix) and s.get("corrected"):
-                kind, stamp, tz = "clock", s["corrected"], s.get("corrected_tz")
-                if lacks and (place := place_zone(s["lat"], s["lon"])):
-                    stamp, tz = local_stamp(s["instant"], place), place
-            else:
-                return
-            self.immich.set_date([aid], stamp, tz)
-            dated[aid] = kind, {"date": stamp, "time_zone": tz}
+                stamp, tz = (local_stamp(s["instant"], place), place) if place \
+                    else (s["corrected"], s.get("corrected_tz"))
+                changes.append(Change("date", "clock", clock, None, {"date": stamp, "time_zone": tz}))
+            return changes
 
-        Change = tuple[str, str, dict[str, Any], dict[str, Any]]
-        done: dict[str, list[str]] = {}
-        location_changes: dict[str, list[Change]] = {}
-        date_changes: dict[str, list[Change]] = {"clock": [], "localtime": []}
-        try:
-            write_all(todo, write, progress, failed=refusals.add)
-        finally:
-            # Also after an error part-way: log, tag and clear what was written, so nothing is written twice.
-            for aid in todo:
-                if aid not in located:
-                    continue
-                s, (name, before) = stored[aid], old[aid]
-                name = name or s.get("file_name", "")
-                location_changes.setdefault(s["source"], []).append(
-                    (aid, name, before,
-                     {"latitude": s["lat"], "longitude": s["lon"], "source": s["source"], "detail": s.get("detail")}))
-                done.setdefault(s["source"], []).append(aid)
-                if aid in dated:
-                    kind, new = dated[aid]
-                    date_changes[kind].append((aid, name, before, new))
-            times, local_times = date_changes["clock"], date_changes["localtime"]
-            for source, changes in location_changes.items():
-                label, tag = SOURCES.get(source, (source, f"Location/{source}"))
-                self.history.log("location", source, f"Location: {label}", self._tag_value(tag), changes)
-            if times:
-                offsets = {stored[aid].get("offset_s", 0) for aid, *_ in times}
-                label = (f"Clock corrected by {_format_offset(offsets.pop())}" if len(offsets) == 1
-                         else f"Clock corrected ({len(offsets)} different offsets)")
-                self.history.log("date", "clock", label, None, times)
-            self.history.log("date", "localtime", "Local time of the place", None, local_times)
-            for source, ids in done.items():
-                tag_assets(self.immich, self._tag_value(SOURCES.get(source, ("", f"Location/{source}"))[1]), ids)
-            self.store.delete_suggestions(TABLE, [aid for ids in done.values() for aid in ids])
-        written = sum(len(ids) for ids in done.values())
-        return {"written": written, "skipped": len(asset_ids) - len(todo), "times_fixed": len(times),
-                "local_times": len(local_times), **refusals.result(written)}
+        out = self.history.write(todo, plan, progress, names=lambda aid: stored[aid].get("file_name", ""),
+                                 settled=lambda ids: self.store.delete_suggestions(TABLE, ids))
+        return {"written": len(out.changes), "skipped": len(asset_ids) - len(todo),
+                "times_fixed": out.count("date", "clock"), "local_times": out.count("date", "localtime"),
+                **out.refused()}
 
     def _tag_value(self, name: str) -> str | None:
         return f"{self.settings.tag_root}/{name}" if self.settings.tag_root else None

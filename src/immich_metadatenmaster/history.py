@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -16,6 +17,9 @@ from .store import Store
 log = logging.getLogger(__name__)
 
 Progress = Callable[[int, int], None]
+# Photos noted in the History at a time, before they are written.
+CHUNK = 50
+_BULK = 500
 _UTC_OFFSET = re.compile(r"^UTC([+-])(\d{1,2})(?::?(\d{2}))?$")
 
 
@@ -86,8 +90,51 @@ class Refusals:
         return {"refused": len(self.ids)} if self.ids else {}
 
 
+@dataclass(frozen=True)
+class Change:
+    """A change to one photo, and the batch of the History it belongs to."""
+
+    kind: str  # "date" or "location"
+    source: str
+    label: str
+    tag: str | None
+    # "date": {date, time_zone, description?}, "location": {latitude, longitude}; more is only for the log.
+    new: dict[str, Any]
+
+    @property
+    def batch(self) -> tuple[str, str, str, str | None]:
+        return self.kind, self.source, self.label, self.tag
+
+
+@dataclass
+class Written:
+    """What a job has written, photo by photo in the order given."""
+
+    changes: dict[str, list[Change]] = field(default_factory=dict)
+    refusals: Refusals = field(default_factory=Refusals)
+
+    def count(self, kind: str, source: str | None = None) -> int:
+        return sum(1 for own in self.changes.values() for c in own
+                   if c.kind == kind and source in (None, c.source))
+
+    def refused(self) -> dict[str, int]:
+        """See Refusals.result."""
+        return self.refusals.result(len(self.changes))
+
+
+def tag_assets(immich: ImmichClient, tag: str | None, asset_ids: list[str]) -> None:
+    """Tag changed assets. Tagging is a convenience: failures are logged, the change itself stands."""
+    if not tag or not asset_ids:
+        return
+    try:
+        for i in range(0, len(asset_ids), _BULK):
+            immich.tag_assets(tag, asset_ids[i:i + _BULK])
+    except Exception as exc:
+        log.warning("Tagging failed: %s", exc)
+
+
 class History:
-    """Logs writes and undoes them.
+    """Writes changes to Immich, logs them and undoes them.
 
     Immich's API rejects an empty location, but Immich treats exactly (0, 0) as "no GPS" and clears it
     when it processes the change (seen in Immich 3.x). Undoing a location written to a photo that had
@@ -103,11 +150,142 @@ class History:
         self.store = store
         self.immich = immich
 
-    def snapshots(self, asset_ids: list[str]) -> dict[str, tuple[str, dict[str, Any]]]:
-        """File name and current state of each asset (empty state if it cannot be read)."""
-        return dict(zip(asset_ids, read_all(asset_ids, self.before)))
+    def write(self, asset_ids: list[str], plan: Callable[[str, dict[str, Any]], list[Change]], progress: Progress, *,
+              names: Callable[[str], str] = lambda aid: "", settled: Callable[[list[str]], None] = lambda ids: None,
+              together: bool = False) -> Written:
+        """Change photos in Immich. `plan` tells a photo's changes from its state before (see snapshot).
 
-    def before(self, asset_id: str) -> tuple[str, dict[str, Any]]:
+        The changes are logged before they are written, a group of photos at a time: even if the tool is
+        killed, everything it wrote can be undone (see recover). After each group, `settled` gets the photos
+        that were changed. On an error or a cancel, the photos on their way are finished and the error is
+        raised; the log then holds exactly what was written. With `together`, all photos get the same single
+        change, in one request per group. `names` gives a file name if a photo cannot be read.
+        """
+        ids = list(dict.fromkeys(asset_ids))
+        out = Written()
+        batches: dict[tuple[str, str, str, str | None], int] = {}
+        size = _BULK if together else CHUNK
+        progress(0, len(ids))
+        with self.store.writing():
+            try:
+                for start in range(0, len(ids), size):
+                    chunk = ids[start:start + size]
+                    before = dict(zip(chunk, read_all(chunk, self._before)))
+                    plans = {aid: plan(aid, before[aid][1]) for aid in chunk}
+                    self.store.plan_changes(batches, [
+                        (c.batch, aid, before[aid][0] or names(aid), before[aid][1], c.new)
+                        for aid in chunk for c in plans[aid]])
+                    done: dict[str, list[Change]] = {}
+                    unanswered: list[tuple[str, Change]] = []
+                    try:
+                        self._write(plans, done, unanswered, together, out.refusals,
+                                    lambda n, _, start=start: progress(start + n, len(ids)))
+                    finally:
+                        unknown = self._ask(unanswered, done)
+                        self.store.settle_changes([
+                            (batches[c.batch], aid, c in done.get(aid, []) or (aid, c) in unknown)
+                            for aid in chunk for c in plans[aid]])
+                        changed = {aid: done[aid] for aid in chunk if aid in done}
+                        out.changes.update(changed)
+                        if changed:
+                            settled(list(changed))
+            finally:
+                self.store.close_batches(list(batches.values()))
+                for batch in batches:
+                    tag_assets(self.immich, batch[3], [aid for aid, own in out.changes.items()
+                                                       if any(c.batch == batch for c in own)])
+        return out
+
+    def _write(self, plans: dict[str, list[Change]], done: dict[str, list[Change]],
+               unanswered: list[tuple[str, Change]], together: bool, refusals: Refusals, progress: Progress) -> None:
+        def write(aid: str) -> None:
+            for c in plans[aid]:
+                try:
+                    if c.kind == "location":
+                        self.immich.set_location([aid], c.new["latitude"], c.new["longitude"])
+                    else:
+                        self.immich.set_date([aid], c.new["date"], c.new["time_zone"])
+                except ImmichError as exc:
+                    if not exc.refused:
+                        unanswered.append((aid, c))
+                    raise
+                done.setdefault(aid, []).append(c)
+                if "description" in c.new:
+                    self.immich.set_description(aid, c.new["description"])
+
+        if together:
+            progress(0, len(plans))
+            new = next(iter(plans.values()))[0].new
+            try:
+                self.immich.set_date(list(plans), new["date"], new["time_zone"])
+                done.update(plans)
+                progress(len(plans), len(plans))
+                return
+            except ImmichError as exc:
+                if not exc.refused:
+                    unanswered += [(aid, c) for aid, own in plans.items() for c in own]
+                    raise
+                # Immich refuses them all if it refuses one: find out which.
+        write_all(plans, write, progress, failed=refusals.add)
+
+    def _ask(self, unanswered: list[tuple[str, Change]], done: dict[str, list[Change]]) -> list[tuple[str, Change]]:
+        """After an error such as a timeout, Immich may still have made the change: those are added to `done`.
+        Returns the ones Immich cannot tell now. They stay in the log, as an undo leaves unchanged photos alone."""
+        reachable = True
+
+        def arrived(item: tuple[str, Change]) -> bool | None:
+            nonlocal reachable
+            aid, c = item
+            if not reachable:
+                return None
+            try:
+                return _shows(self.immich.asset(aid), c.kind, c.new)
+            except ImmichError as exc:
+                if exc.refused:
+                    return False
+                reachable = False
+                return None
+
+        answers = list(zip(unanswered, read_all(unanswered, arrived)))
+        for (aid, c), answer in answers:
+            if answer:
+                done.setdefault(aid, []).append(c)
+        return [item for item, answer in answers if answer is None]
+
+    def recover(self, progress: Progress = _noop) -> dict[str, int]:
+        """Complete the log of jobs that were interrupted, e.g. because the tool was killed. For the last few
+        photos it is not known whether they were written: Immich tells."""
+        with self.store.writing(alone=True):
+            return self._recover(progress)
+
+    def _recover(self, progress: Progress) -> dict[str, int]:
+        interrupted = self.store.interrupted_batches()
+        kept = 0
+        for i, (batch_id, unknown) in enumerate(interrupted.items()):
+            progress(i, len(interrupted))
+            batch = self.store.change_batch(batch_id)
+            changes = {c["asset_id"]: c for c in batch["changes"]} if batch else {}
+
+            def written(aid: str) -> bool:
+                try:
+                    current = self.immich.asset(aid)
+                except ImmichError as exc:
+                    if not exc.refused:
+                        raise
+                    return False  # deleted in Immich since
+                return _shows(current, batch["kind"], changes[aid]["new"])  # type: ignore[index]
+
+            unknown = [aid for aid in unknown if aid in changes]
+            self.store.settle_changes(
+                [(batch_id, aid, there) for aid, there in zip(unknown, read_all(unknown, written))])
+            self.store.close_batches([batch_id], interrupted=True)
+            if batch and (after := self.store.change_batch(batch_id)):
+                kept += after["count"]
+                tag_assets(self.immich, batch["tag"], [c["asset_id"] for c in after["changes"]])
+        progress(len(interrupted), len(interrupted))
+        return {"batches": len(interrupted), "changes": kept}
+
+    def _before(self, asset_id: str) -> tuple[str, dict[str, Any]]:
         """File name and current state of an asset about to be changed (empty state if it cannot be read)."""
         try:
             a = self.immich.asset(asset_id)
@@ -115,12 +293,6 @@ class History:
         except Exception as exc:
             log.warning("Cannot read %s before changing it: %s", asset_id, exc)
             return "", {}
-
-    def log(self, kind: str, source: str, label: str, tag: str | None,
-            changes: list[tuple[str, str, dict[str, Any], dict[str, Any]]]) -> int | None:
-        if not changes:
-            return None
-        return self.store.add_changes(kind, source, label, tag, changes)
 
     @staticmethod
     def undoable(batch: dict[str, Any]) -> bool:
@@ -190,14 +362,13 @@ class History:
             stamp = restore_stamp(old)
             if stamp is None:
                 return "skipped"
-            if not _same_instant(current.taken_at, new.get("date")):
+            if not _shows(current, kind, new):
                 return "changed"
             self.immich.set_date([aid], stamp, iana_name(old.get("time_zone")))
             if "description" in new and old.get("description") is not None:
                 self.immich.set_description(aid, old["description"])
             return "restored"
-        if not (_same_degrees(current.latitude, new.get("latitude"))
-                and _same_degrees(current.longitude, new.get("longitude"))):
+        if not _shows(current, kind, new):
             return "changed"
         if old.get("latitude") is not None and old.get("longitude") is not None:
             self.immich.set_location([aid], old["latitude"], old["longitude"])
@@ -232,6 +403,13 @@ class History:
             except ImmichError as exc:
                 log.error("Could not put the location of %s back: %s", aid, exc)
         return cleared
+
+
+def _shows(asset: Asset, kind: str, new: dict[str, Any]) -> bool:
+    """Whether Immich shows what was written."""
+    if kind == "date":
+        return _same_instant(asset.taken_at, new.get("date"))
+    return _same_degrees(asset.latitude, new.get("latitude")) and _same_degrees(asset.longitude, new.get("longitude"))
 
 
 def _same_degrees(a: float | None, b: float | None) -> bool:

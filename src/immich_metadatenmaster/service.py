@@ -23,10 +23,9 @@ from .dates import DateSpec, timestamps, years_between
 from .estimators import AgeEstimator, backend_name, create_estimator, default_sigma_scale
 from .faces import crop_face, face_size, load_image
 from .filename_dates import date_from_name, differs
-from .history import History, Refusals
-from .immich import Asset, Face, ImmichClient, ImmichError
+from .history import Change, History
+from .immich import Asset, Face, ImmichClient
 from .inference import AgeObservation, DateEstimate, EstimationError, estimate_date
-from .parallel import write_all
 from .store import DatedRecord, Store
 
 log = logging.getLogger(__name__)
@@ -155,61 +154,26 @@ class AgeGuesser:
         day = spec.anchor(self.settings.date_anchor)
         tz = self.settings.timezone
         asset_ids = list(dict.fromkeys(asset_ids))
-        total = len(asset_ids)
-        old: dict[str, tuple[str, dict[str, Any]]] = {}
-        written: dict[str, str] = {}
-        refusals = Refusals()
-        try:
-            if keep_order:
-                stamps = dict(zip(asset_ids, timestamps(day, total, tz)))
-                write_all(asset_ids, self._date_writer(stamps, tz, old, written), progress, failed=refusals.add)
-            else:
-                stamp = timestamps(day, 1, tz)[0]
-                old.update(self.history.snapshots(asset_ids))
-                for i in range(0, total, _BULK):
-                    chunk = asset_ids[i:i + _BULK]
-                    try:
-                        self.immich.set_date(chunk, stamp, tz)
-                        written.update({aid: stamp for aid in chunk})
-                    except ImmichError as exc:
-                        if not exc.refused:
-                            raise
-                        # Immich refuses them all if it refuses one: find out which.
-                        write_all(chunk, self._date_writer(dict.fromkeys(chunk, stamp), tz, old, written),
-                                  lambda done, _, start=i: progress(start + done, total), failed=refusals.add)
-                    progress(min(i + _BULK, total), total)
-        finally:
-            # Also when stopped part-way (cancelled or an error): record exactly what was written.
-            done = [aid for aid in asset_ids if aid in written]
-            self._log_dates("manual", f"Known date {spec.label}", "Date/Manual", old, done, written, tz)
+        times = timestamps(day, len(asset_ids), tz) if keep_order else timestamps(day, 1, tz) * len(asset_ids)
+
+        def settled(ids: list[str]) -> None:
             self.store.save_dated(*(DatedRecord(aid, "manual", spec.label, spec.precision, spec.start, spec.end, day)
-                                    for aid in done))
-            self.store.delete_estimates(done)
-            self.store.delete_suggestions("name_date", done)
-            self._tag("Date/Manual", done)
-        return {"written": len(written), "date": day.isoformat(), "label": spec.label,
-                **refusals.result(len(written)), **self._remove_from_album(remove_from_album, done)}
+                                    for aid in ids))
+            self.store.delete_estimates(ids)
+            self.store.delete_suggestions("name_date", ids)
 
-    def _date_writer(self, stamps: dict[str, str], tz: str, old: dict[str, tuple[str, dict[str, Any]]],
-                     written: dict[str, str]) -> Callable[[str], None]:
-        """Writes a photo's date, noting its state before and what was written (for write_all)."""
-        def write(aid: str) -> None:
-            old[aid] = self.history.before(aid)
-            self.immich.set_date([aid], stamps[aid], tz)
-            written[aid] = stamps[aid]
-        return write
+        plan = self._date_plan("manual", f"Known date {spec.label}", "Date/Manual", dict(zip(asset_ids, times)))
+        out = self.history.write(asset_ids, plan, progress, settled=settled, together=not keep_order)
+        return {"written": len(out.changes), "date": day.isoformat(), "label": spec.label, **out.refused(),
+                **self._remove_from_album(remove_from_album, list(out.changes))}
 
-    def _log_dates(self, source: str, label: str, tag: str, old: dict[str, tuple[str, dict[str, Any]]],
-                   done: list[str], written: dict[str, str], tz: str,
-                   descriptions: dict[str, str] | None = None) -> None:
-        changes = []
-        for aid in done:
-            new: dict[str, Any] = {"date": written[aid], "time_zone": tz}
-            if descriptions and aid in descriptions:
-                new["description"] = descriptions[aid]
-            name, before = old.get(aid, ("", {}))
-            changes.append((aid, name, before, new))
-        self.history.log("date", source, label, self._tag_value(tag), changes)
+    def _date_plan(self, source: str, label: str, tag: str, stamps: dict[str, str]
+                   ) -> Callable[[str, dict[str, Any]], list[Change]]:
+        """For History.write: each photo gets its timestamp."""
+        def plan(aid: str, before: dict[str, Any]) -> list[Change]:
+            return [Change("date", source, label, self._tag_value(tag),
+                           {"date": stamps[aid], "time_zone": self.settings.timezone})]
+        return plan
 
     # --- estimation -------------------------------------------------------------------------
 
@@ -272,39 +236,32 @@ class AgeGuesser:
         tz = self.settings.timezone
         estimates = {aid: DateEstimate.from_dict(stored[aid]["estimate"]) for aid in todo}
         stamps = _in_order({aid: est.median for aid, est in estimates.items()}, tz)
-        old: dict[str, tuple[str, dict[str, Any]]] = {}
-        written: dict[str, str] = {}
-        refusals = Refusals()
-        descriptions: dict[str, str] = {}
-        write_date = self._date_writer(stamps, tz, old, written)
+        date_only = self._date_plan("estimate", "Estimated from faces", "Date/Estimated", stamps)
 
-        def write(aid: str) -> None:
-            write_date(aid)
-            if self.settings.write_description:
-                descriptions[aid] = self._write_description(aid, estimates[aid])
+        def plan(aid: str, before: dict[str, Any]) -> list[Change]:
+            [change] = date_only(aid, before)
+            if self.settings.write_description and before:  # unread, the user's own text would be lost
+                change.new["description"] = self._description(aid, estimates[aid], before.get("description") or "")
+            return [change]
 
-        try:
-            write_all(todo, write, progress, failed=refusals.add)
-        finally:
-            done = [aid for aid in todo if aid in written]
-            self._log_dates("estimate", "Estimated from faces", "Date/Estimated", old, done, written, tz, descriptions)
+        def settled(ids: list[str]) -> None:
             self.store.save_dated(*(
                 DatedRecord(aid, "estimate", f"≈ {est.label} ({est.range_label})", "estimate", est.low, est.high,
-                            est.median) for aid in done for est in [estimates[aid]]))
-            self.store.delete_estimates(done)
-            self._tag("Date/Estimated", done)
-        return {"written": len(done), "skipped": len(asset_ids) - len(todo), **refusals.result(len(done)),
-                **self._remove_from_album(remove_from_album, done)}
+                            est.median) for aid in ids for est in [estimates[aid]]))
+            self.store.delete_estimates(ids)
 
-    def _write_description(self, asset_id: str, est: DateEstimate) -> str:
+        out = self.history.write(todo, plan, progress, settled=settled)
+        return {"written": len(out.changes), "skipped": len(asset_ids) - len(todo), **out.refused(),
+                **self._remove_from_album(remove_from_album, list(out.changes))}
+
+    @staticmethod
+    def _description(asset_id: str, est: DateEstimate, current: str) -> str:
+        """The photo's description with a line on where its date comes from (replacing an earlier one)."""
         people = ", ".join(f"{o.person_name} ≈ {o.estimated_age:.0f} y" for o in est.observations
                            if o.asset_id == asset_id) or "photos of the same event"
         line = f"{DESCRIPTION_PREFIX} {est.label} (90% range {est.range_label}; {people})"
-        current = self.immich.asset(asset_id).description
         kept = [ln for ln in current.splitlines() if not ln.startswith(_OLD_PREFIXES)]
-        description = "\n".join([*kept, line]).strip()
-        self.immich.set_description(asset_id, description)
-        return description
+        return "\n".join([*kept, line]).strip()
 
     # --- dates from file names --------------------------------------------------------------
 
@@ -338,21 +295,17 @@ class AgeGuesser:
         stamps = _in_order({aid: t.date() for aid, t in times.items() if not stored[aid]["has_time"]}, tz)
         for aid, t in times.items():
             stamps.setdefault(aid, t.replace(tzinfo=ZoneInfo(tz)).isoformat(timespec="milliseconds"))
-        old: dict[str, tuple[str, dict[str, Any]]] = {}
-        written: dict[str, str] = {}
-        refusals = Refusals()
-        try:
-            write_all(todo, self._date_writer(stamps, tz, old, written), progress, failed=refusals.add)
-        finally:
-            done = [aid for aid in todo if aid in written]
-            self._log_dates("filename", "Dates from file names", "Date/File name", old, done, written, tz)
+
+        def settled(ids: list[str]) -> None:
             self.store.save_dated(*(DatedRecord(aid, "filename", stored[aid]["label"], "day", day, day, day)
-                                    for aid in done for day in [times[aid].date()]))
-            self.store.delete_suggestions("name_date", done)
-            self.store.delete_estimates(done)
-            self._tag("Date/File name", done)
-        return {"written": len(done), "skipped": len(asset_ids) - len(todo), **refusals.result(len(done)),
-                **self._remove_from_album(remove_from_album, done)}
+                                    for aid in ids for day in [times[aid].date()]))
+            self.store.delete_suggestions("name_date", ids)
+            self.store.delete_estimates(ids)
+
+        out = self.history.write(todo, self._date_plan("filename", "Dates from file names", "Date/File name", stamps),
+                                 progress, settled=settled)
+        return {"written": len(out.changes), "skipped": len(asset_ids) - len(todo), **out.refused(),
+                **self._remove_from_album(remove_from_album, list(out.changes))}
 
     def _remove_from_album(self, album_id: str | None, asset_ids: list[str]) -> dict[str, Any]:
         """Take dated assets out of the working album. The photos themselves stay in Immich."""
@@ -369,9 +322,6 @@ class AgeGuesser:
 
     def _tag_value(self, name: str) -> str | None:
         return f"{self.settings.tag_root}/{name}" if self.settings.tag_root else None
-
-    def _tag(self, name: str, asset_ids: list[str]) -> None:
-        tag_assets(self.immich, self._tag_value(name), asset_ids)
 
     # --- calibration ------------------------------------------------------------------------
 
@@ -445,17 +395,6 @@ def _in_order(days: dict[str, date], tz: str) -> dict[str, str]:
 
 def report_dict(report: CalibrationReport) -> dict[str, Any]:
     return asdict(report)
-
-
-def tag_assets(immich: ImmichClient, tag: str | None, asset_ids: list[str]) -> None:
-    """Tag changed assets. Tagging is a convenience: failures are logged, the change itself stands."""
-    if not tag or not asset_ids:
-        return
-    try:
-        for i in range(0, len(asset_ids), _BULK):
-            immich.tag_assets(tag, asset_ids[i:i + _BULK])
-    except Exception as exc:
-        log.warning("Tagging failed: %s", exc)
 
 
 def open_store(data_dir: Path, backup_dir: str = "") -> Store:
